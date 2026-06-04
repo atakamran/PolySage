@@ -2,8 +2,19 @@
 > polysage@0.1.0 start
 > next start
 
-  ▲ Next.js 14.2.33
-  - Local:        http://localhost:3000
-
- ✓ Starting...
- ✓ Ready in 1028ms
+ ⨯ Failed to start server
+Error: listen EADDRINUSE: address already in use :::3000
+    at Server.setupListenHandle [as _listen2] (node:net:2008:16)
+    at listenInCluster (node:net:2065:12)
+    at Server.listen (node:net:2170:7)
+    at C:\Users\Kamran\Documents\GitHub\PolySage\node_modules\next\dist\server\lib\start-server.js:280:16
+    at new Promise (<anonymous>)
+    at startServer (C:\Users\Kamran\Documents\GitHub\PolySage\node_modules\next\dist\server\lib\start-server.js:191:11)
+    at Module.nextStart (C:\Users\Kamran\Documents\GitHub\PolySage\node_modules\next\dist\cli\next-start.js:25:40)
+    at C:\Users\Kamran\Documents\GitHub\PolySage\node_modules\next\dist\bin\next:105:856 {
+  code: 'EADDRINUSE',
+  errno: -4091,
+  syscall: 'listen',
+  address: '::',
+  port: 3000
+}

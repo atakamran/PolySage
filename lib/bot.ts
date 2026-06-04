@@ -37,8 +37,12 @@ export async function runScan(): Promise<ScanReport> {
     let status = "skipped";
     let detail = risk.reason ?? "";
 
+    // Find market end date for position tracking
+    const market = markets.find((m) => m.id === signal.marketId);
+    const marketEndDate = market?.endDate;
+
     if (risk.allowed) {
-      const result = await execute(signal, risk.cappedSize, live.mode);
+      const result = await execute(signal, risk.cappedSize, live.mode, marketEndDate);
       if (result.ok) {
         status = "executed";
         detail = result.message;

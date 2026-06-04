@@ -9,19 +9,25 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        bg: "#0a0b0e",
-        surface: "#111318",
-        border: "#1e2029",
-        muted: "#6b7280",
-        accent: "#6366f1",
-        "accent-dim": "#4f46e5",
-        green: { 400: "#4ade80", 500: "#22c55e" },
-        red: { 400: "#f87171", 500: "#ef4444" },
+        // Dark navy base
+        bg: "#070b16",
+        surface: "#0c1322",
+        "surface-2": "#111a2e",
+        border: "#1c2740",
+        muted: "#7d8aa3",
+        // Gold accent system
+        accent: "#e9c46a",
+        "accent-dim": "#caa53d",
+        "accent-deep": "#9c7d28",
+        gold: "#e9c46a",
+        // Semantic
+        green: { 400: "#34d399", 500: "#10b981" },
+        red: { 400: "#fb7185", 500: "#f43f5e" },
         yellow: { 400: "#facc15" },
       },
       fontFamily: {
         mono: ["'JetBrains Mono'", "monospace"],
-        sans: ["Inter", "sans-serif"],
+        sans: ["Outfit", "Inter", "sans-serif"],
       },
       animation: {
         "pulse-slow": "pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite",

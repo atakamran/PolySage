@@ -1,4 +1,4 @@
-export type Mode = "paper" | "test" | "live";
+export type Mode = "paper" | "live";
 
 export interface Market {
   id: string;
@@ -10,6 +10,16 @@ export interface Market {
   liquidity: number;
   endDate: string;
   url?: string;
+  image?: string;
+  slug?: string;
+}
+
+export interface CryptoMarket extends Market {
+  token: string; // e.g. "BTC", "ETH"
+  priceChange1h?: number;
+  priceChange24h?: number;
+  tradingActivity: "high" | "medium" | "low";
+  recommendedHold: string; // e.g. "5m", "1h", "1d"
 }
 
 export interface Signal {
@@ -31,13 +41,18 @@ export interface Position {
   question: string;
   side: "YES" | "NO";
   entryPrice: number;
+  currentPrice?: number;
   size: number; // USD staked
   shares: number;
   status: "open" | "won" | "lost" | "closed";
   openedAt: string;
   closedAt?: string;
+  estimatedCloseDate?: string; // market end date
   pnl?: number;
+  unrealizedPnl?: number;
   mode: Mode;
+  confidence?: number;
+  edge?: number;
 }
 
 export interface Trade {
@@ -88,4 +103,8 @@ export interface Analytics {
   losses: number;
   roi: number;
   equityCurve: { t: string; equity: number }[];
+  avgHoldTime?: string;
+  bestTrade?: number;
+  worstTrade?: number;
+  sharpeRatio?: number;
 }

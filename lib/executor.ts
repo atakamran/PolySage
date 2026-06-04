@@ -1,7 +1,8 @@
-// paper / test / live execution.
+// paper / live execution.
 import { v4 as uuid } from "uuid";
 import type { Mode, Signal, Position, Trade } from "./types";
 import { addPosition, appendTrade } from "./store";
+import { placeOrder } from "./polymarket";
 
 export interface ExecResult {
   ok: boolean;
@@ -12,22 +13,51 @@ export interface ExecResult {
 /**
  * Executes a sized signal.
  *  - paper: pure simulation, instantly books a position.
- *  - test:  same as paper but tagged + would call Bullpen CLI with --preview (dry run).
  *  - live:  GUARDED. Real execution is intentionally not wired up.
  */
-export async function execute(signal: Signal, size: number, mode: Mode): Promise<ExecResult> {
+export async function execute(signal: Signal, size: number, mode: Mode, marketEndDate?: string): Promise<ExecResult> {
   const price = signal.side === "YES" ? signal.marketProbability : 1 - signal.marketProbability;
   const shares = price > 0 ? Math.round((size / price) * 100) / 100 : 0;
 
   if (mode === "live") {
-    return {
-      ok: false,
-      message:
-        "LIVE execution is intentionally disabled in this build. Wire up Polymarket CLOB / Bullpen `--yes` in lib/executor.ts to enable real trades.",
+    // Route through the guarded Polymarket adapter. It refuses unless fully armed.
+    const live = await placeOrder(signal, size, price);
+    if (!live.ok) return { ok: false, message: `[LIVE] ${live.message}` };
+    // If a real order succeeded we still record it locally for the dashboard.
+    const livePos: Position = {
+      id: live.orderId ?? uuid(),
+      marketId: signal.marketId,
+      question: signal.question,
+      side: signal.side,
+      entryPrice: Math.round(price * 1000) / 1000,
+      size,
+      shares,
+      status: "open",
+      openedAt: new Date().toISOString(),
+      estimatedCloseDate: marketEndDate,
+      mode,
+      confidence: signal.confidence,
+      edge: signal.edge,
     };
+    addPosition(livePos);
+    appendTrade({
+      id: livePos.id,
+      marketId: signal.marketId,
+      question: signal.question,
+      side: signal.side,
+      action: "open",
+      price: livePos.entryPrice,
+      size,
+      mode,
+      confidence: signal.confidence,
+      edge: signal.edge,
+      rationale: signal.rationale,
+      timestamp: livePos.openedAt,
+    });
+    return { ok: true, position: livePos, message: `[LIVE] Order placed: ${live.message}` };
   }
 
-  // paper + test both simulate the fill.
+  // paper mode simulates the fill.
   const position: Position = {
     id: uuid(),
     marketId: signal.marketId,
@@ -38,7 +68,10 @@ export async function execute(signal: Signal, size: number, mode: Mode): Promise
     shares,
     status: "open",
     openedAt: new Date().toISOString(),
+    estimatedCloseDate: marketEndDate,
     mode,
+    confidence: signal.confidence,
+    edge: signal.edge,
   };
 
   addPosition(position);
@@ -59,7 +92,7 @@ export async function execute(signal: Signal, size: number, mode: Mode): Promise
   };
   appendTrade(trade);
 
-  const tag = mode === "test" ? "[TEST/preview] " : "[PAPER] ";
+  const tag = "[PAPER] ";
   return {
     ok: true,
     position,

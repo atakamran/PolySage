@@ -31,7 +31,10 @@ export function readState(): AppState {
     return s;
   }
   try {
-    return { ...defaultState(), ...JSON.parse(fs.readFileSync(STATE_FILE, "utf-8")) };
+    const raw = { ...defaultState(), ...JSON.parse(fs.readFileSync(STATE_FILE, "utf-8")) };
+    // Migrate old "test" mode to "paper"
+    if ((raw.mode as string) === "test") raw.mode = "paper";
+    return raw;
   } catch {
     return defaultState();
   }
@@ -46,7 +49,9 @@ export function readTrades(): Trade[] {
   ensureDir();
   if (!fs.existsSync(TRADES_FILE)) return [];
   try {
-    return JSON.parse(fs.readFileSync(TRADES_FILE, "utf-8"));
+    const trades = JSON.parse(fs.readFileSync(TRADES_FILE, "utf-8"));
+    // Migrate old "test" mode trades to "paper"
+    return trades.map((t: any) => ({ ...t, mode: t.mode === "test" ? "paper" : t.mode }));
   } catch {
     return [];
   }
@@ -105,6 +110,30 @@ export function computeAnalytics(): Analytics {
       curve.push({ t: t.timestamp, equity });
     });
 
+  // Compute additional analytics
+  const closedPnls = closed.map((p) => p.pnl ?? 0);
+  const bestTrade = closedPnls.length ? Math.max(...closedPnls) : 0;
+  const worstTrade = closedPnls.length ? Math.min(...closedPnls) : 0;
+
+  // Average hold time
+  let avgHoldMs = 0;
+  const closedWithTimes = closed.filter((p) => p.openedAt && p.closedAt);
+  if (closedWithTimes.length) {
+    avgHoldMs = closedWithTimes.reduce((sum, p) => {
+      return sum + (new Date(p.closedAt!).getTime() - new Date(p.openedAt).getTime());
+    }, 0) / closedWithTimes.length;
+  }
+  const avgHoldMins = Math.floor(avgHoldMs / 60000);
+  const avgHoldTime = avgHoldMins < 60 ? `${avgHoldMins}m` : `${Math.floor(avgHoldMins / 60)}h ${avgHoldMins % 60}m`;
+
+  // Simple Sharpe ratio approximation
+  const mean = closedPnls.length ? closedPnls.reduce((a, b) => a + b, 0) / closedPnls.length : 0;
+  const variance = closedPnls.length > 1
+    ? closedPnls.reduce((sum, p) => sum + (p - mean) ** 2, 0) / (closedPnls.length - 1)
+    : 0;
+  const stdDev = Math.sqrt(variance);
+  const sharpeRatio = stdDev > 0 ? mean / stdDev : 0;
+
   return {
     balance: state.balance,
     realizedPnl: state.realizedPnl,
@@ -117,6 +146,10 @@ export function computeAnalytics(): Analytics {
     losses,
     roi,
     equityCurve: curve,
+    avgHoldTime: closedWithTimes.length ? avgHoldTime : undefined,
+    bestTrade,
+    worstTrade,
+    sharpeRatio: Math.round(sharpeRatio * 100) / 100,
   };
 }
 

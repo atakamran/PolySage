@@ -1,12 +1,11 @@
 // All tunable settings + safety validation.
 export const config = {
   // ── Capital ────────────────────────────────────────────────
-  startingBalance: Number(process.env.STARTING_BALANCE ?? 1000),
+  startingBalance: Number(process.env.STARTING_BALANCE ?? 100),
 
   // ── Execution mode ─────────────────────────────────────────
-  // paper = simulated, no money. test = paper + verbose logging / Bullpen preview.
-  // live  = real execution (left guarded on purpose).
-  defaultMode: (process.env.MODE ?? "paper") as "paper" | "test" | "live",
+  // paper = simulated, no money at risk. live = real execution (guarded).
+  defaultMode: (process.env.MODE ?? "paper") as "paper" | "live",
 
   // ── Signal engine thresholds ───────────────────────────────
   minConfidence: Number(process.env.MIN_CONFIDENCE ?? 0.6), // 60%
@@ -27,6 +26,27 @@ export const config = {
   // ── Data sources (optional — falls back to mock data) ──────
   polymarketGammaApi: process.env.POLYMARKET_GAMMA_API ?? "https://gamma-api.polymarket.com",
   newsApiKey: process.env.NEWS_API_KEY ?? "",
+
+  // ── Market focus ───────────────────────────────────────────
+  // Only scan markets in these categories...
+  focusCategories: (process.env.FOCUS_CATEGORIES ?? "crypto,politics")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean),
+  // ...resolving between this many days from now (near-term only).
+  minResolveDays: Number(process.env.MIN_RESOLVE_DAYS ?? 1),
+  maxResolveDays: Number(process.env.MAX_RESOLVE_DAYS ?? 7),
+
+  // ── Live trading (Polymarket CLOB) — GUARDED ───────────────
+  // These let the bot place REAL orders. They do NOTHING until you also set
+  // MODE=live AND flip enableLiveTrading. Never commit these to git.
+  polymarketClobApi: process.env.POLYMARKET_CLOB_API ?? "https://clob.polymarket.com",
+  polymarketPrivateKey: process.env.POLYMARKET_PRIVATE_KEY ?? "", // wallet key (signs orders)
+  polymarketApiKey: process.env.POLYMARKET_API_KEY ?? "",         // CLOB API key
+  polymarketApiSecret: process.env.POLYMARKET_API_SECRET ?? "",
+  polymarketApiPassphrase: process.env.POLYMARKET_API_PASSPHRASE ?? "",
+  // Master kill-switch. Must be the literal string "I_UNDERSTAND_THE_RISK".
+  enableLiveTrading: process.env.ENABLE_LIVE_TRADING === "I_UNDERSTAND_THE_RISK",
 };
 
 export function validateConfig(): string[] {
