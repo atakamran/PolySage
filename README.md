@@ -11,7 +11,9 @@ Built with **Next.js 14 (App Router) · TypeScript · Tailwind CSS · Recharts**
 ## What it does
 
 - **AI signal engine** — Claude estimates the true probability of each market plus a confidence score; trades only fire above **60% confidence** and a **5% edge**.
-- **Three modes** — `paper` (default, simulated), `test` (dry-run / Bullpen preview), `live` (guarded — real execution intentionally disabled until you wire it up).
+- **$100 paper bankroll** — small, realistic starting balance focused on near-term **crypto & politics** markets that resolve within the next **3–7 days**.
+- **Balance projection** — a Monte Carlo engine forecasts what your $100 becomes after **3 days / 1 week / 30 days** (median + likely range + win odds).
+- **Two modes** — `paper` (default, simulated) and `live` (guarded — routes through a Polymarket CLOB adapter that stays inert until you explicitly arm it).
 - **Kelly sizing** — stakes scale with your edge; **half-Kelly** by default for safety.
 - **Risk gate** — per-trade cap (5%), stop-loss (−20%), max 3 open positions, no doubling up on a market.
 - **Live dashboard** — balance, P&L, win rate, equity curve, live trade feed, open positions, trending markets, copy leaderboard.
@@ -58,13 +60,36 @@ Everything else in `.env.example` (bankroll, thresholds, Kelly fraction, risk ca
 
 ---
 
-## The three modes
+## The modes
 
 | Mode | What happens | Money at risk |
 |------|--------------|---------------|
 | **Paper** *(default)* | Fully simulated fills against live market prices. | None |
-| **Test** | Same as paper but tagged for dry-run / Bullpen `--preview`. | None |
-| **Live** | **Guarded.** Returns a safety message instead of trading. To enable real execution you must wire up the Polymarket CLOB or [Bullpen CLI](https://cli.bullpen.fi/) `--yes` flag in `lib/executor.ts`. | Real funds |
+| **Live** | **Guarded.** Orders route through `lib/polymarket.ts`, which refuses to trade until you (1) set `MODE=live`, (2) add Polymarket credentials, (3) flip `ENABLE_LIVE_TRADING="I_UNDERSTAND_THE_RISK"`, and (4) install the CLOB client. | Real funds |
+
+## Letting the site trade your Polymarket account (live)
+
+This is **off by default and intentionally hard to turn on.** To wire your own Polymarket account so the bot can place real orders:
+
+1. **Fund a Polymarket wallet** (USDC on Polygon) you're willing to risk.
+2. **Generate CLOB API credentials** for that wallet (via Polymarket or the `py-clob-client` `create_api_key` flow). You'll get an **API key, secret, and passphrase**.
+3. **Put them in `.env`** (never commit it — it's gitignored):
+   ```ini
+   MODE=live
+   POLYMARKET_PRIVATE_KEY=0x...        # the wallet key that signs orders
+   POLYMARKET_API_KEY=...
+   POLYMARKET_API_SECRET=...
+   POLYMARKET_API_PASSPHRASE=...
+   ENABLE_LIVE_TRADING=I_UNDERSTAND_THE_RISK
+   ```
+4. **Install the order client and finish the adapter:**
+   ```bash
+   npm install @polymarket/clob-client ethers
+   ```
+   Then implement the marked TODO in `placeOrder()` inside `lib/polymarket.ts` (the exact code is sketched in the comments).
+5. **Start tiny.** Test one market with a $1 order before trusting it with size.
+
+> 🔐 **Security:** your private key controls real funds. Keep `.env` local, never paste keys into chats or commits, and consider a dedicated low-balance wallet.
 
 ---
 
@@ -89,9 +114,12 @@ polysage/
 │   ├── config.ts             # all tunable settings + safety validation
 │   ├── types.ts              # shared TypeScript types
 │   ├── signals.ts            # Claude AI signal engine (the brain)
+│   ├── projection.ts         # Monte Carlo balance projection (3d / 1wk / 30d)
+│   ├── simulation.ts         # trade-resolution engine (entry/target/stop → analytics)
+│   ├── polymarket.ts         # GUARDED live-trading adapter (CLOB)
 │   ├── kelly.ts              # Kelly Criterion position sizing
 │   ├── risk.ts               # risk management gate
-│   ├── executor.ts           # paper / test / live execution
+│   ├── executor.ts           # paper / live execution
 │   ├── datasources.ts        # markets, news, leaderboard (live + mock fallback)
 │   ├── bot.ts                # scan → signal → size → risk → execute loop
 │   ├── store.ts              # JSON persistence + analytics
