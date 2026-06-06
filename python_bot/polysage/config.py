@@ -41,6 +41,7 @@ VALID_STRATEGIES = (
     "oracle_lag",
     "oracle_lag_pro",
     "oracle_fusion",
+    "oracle_quant",
 )
 
 
@@ -61,7 +62,7 @@ def _get_int(name: str, default: int) -> int:
 @dataclass
 class Config:
     mode: str = "paper"
-    strategy: str = "oracle_lag_pro"
+    strategy: str = "oracle_quant"
     assets: List[str] = field(default_factory=lambda: ["btc", "eth", "sol", "xrp"])
 
     # Live auth (unused / empty in paper mode).
@@ -73,9 +74,17 @@ class Config:
     # Risk / sizing.
     paper_bankroll: float = 100.0
     notional_per_trade: float = 5.0
+    # When equity drops below this, size each trade as equity / max positions
+    # instead of the fixed notional (keeps a small account from over-betting).
+    small_account_equity: float = 20.0
     daily_loss_limit: float = -5.0
     max_concurrent_positions: int = 4
     small_stake_mode: str = "floor"  # "floor" | "skip"
+
+    # Paper-realism toggle. When True (default), paper fills pay the modeled
+    # spread + slippage + fee from costs.py, matching live frictions. Set False
+    # only to reproduce the old "optimistic" fills.
+    realistic_fills: bool = True
 
     @property
     def is_live(self) -> bool:
@@ -86,7 +95,7 @@ class Config:
         assets = [a.strip().lower() for a in _get("ASSETS", "btc,eth,sol,xrp").split(",") if a.strip()]
         cfg = cls(
             mode=_get("MODE", "paper").lower(),
-            strategy=_get("STRATEGY", "oracle_lag_pro").lower(),
+            strategy=_get("STRATEGY", "oracle_quant").lower(),
             assets=assets,
             private_key=_get("POLY_PRIVATE_KEY"),
             funder=_get("POLY_FUNDER"),
@@ -94,9 +103,11 @@ class Config:
             chain_id=_get_int("CHAIN_ID", 137),
             paper_bankroll=_get_float("PAPER_BANKROLL", 100.0),
             notional_per_trade=_get_float("NOTIONAL_PER_TRADE", 5.0),
+            small_account_equity=_get_float("SMALL_ACCOUNT_EQUITY", 20.0),
             daily_loss_limit=_get_float("DAILY_LOSS_LIMIT", -5.0),
             max_concurrent_positions=_get_int("MAX_CONCURRENT_POSITIONS", 4),
             small_stake_mode=_get("SMALL_STAKE_MODE", "floor").lower(),
+            realistic_fills=_get("REALISTIC_FILLS", "true").lower() not in ("0", "false", "no"),
         )
         cfg.validate()
         return cfg

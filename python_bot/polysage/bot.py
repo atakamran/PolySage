@@ -14,13 +14,21 @@ from typing import Dict
 
 from .chart import render_equity_html
 from .config import Config
+from .costs import CostModel, price_impact
 from .executor import Executor, Position
-from .feeds import BinanceFeed, Market, discover_markets, refresh_book
+from .feeds import (BinanceFeed, Market, discover_markets, fetch_resolution,
+                    refresh_book)
 from .ledger import Ledger, Trade
 from .risk import RiskManager
 from .signals import compute_signal
-from .sizing import size_order
+from .sizing import MIN_ORDER_USD, size_order
 from .strategies import get_strategy
+
+# Brief window to catch a fast on-chain resolution before settling on the
+# captured close price. Kept short because these 5-min markets' UMA resolution
+# typically lags far beyond any useful wait; the close-price outcome (captured
+# AT t_end) is accurate regardless, so we don't stall the position.
+RESOLUTION_GRACE = 20.0
 
 
 class Bot:
@@ -30,6 +38,9 @@ class Bot:
         self.feed = BinanceFeed(cfg.assets)
         self.markets: Dict[str, Market] = {}
         self.positions: Dict[str, Position] = {}
+        # When we first saw a held window pass its end, to bound the wait for the
+        # real on-chain resolution before falling back to a spot-derived outcome.
+        self._await_resolution: Dict[str, float] = {}
         self._data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
         self._state_path = os.path.join(self._data_dir, "paper_account.json")
         # Continue the saved paper account across runs (reset via `run.py reset`).
@@ -54,7 +65,9 @@ class Bot:
         if cfg.is_live:
             from .auth import build_live_client
             client = build_live_client(cfg)
-        self.executor = Executor(cfg.mode, client)
+        self.cost_model = CostModel.from_env()
+        self.executor = Executor(cfg.mode, client, cost_model=self.cost_model,
+                                 realistic=cfg.realistic_fills)
 
     def _init_trade_log(self) -> str:
         data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -63,7 +76,8 @@ class Bot:
         path = os.path.join(data_dir, f"paper_trades_{stamp}.csv")
         with open(path, "w", encoding="utf-8") as f:
             f.write("utc_time,slug,asset,side,shares,entry,exit,pnl_usd,"
-                    "reason,equity,cash,realized_pnl,wins,losses\n")
+                    "fee_usd,slippage_usd,reason,equity,cash,realized_pnl,"
+                    "wins,losses\n")
         print(f"[log] paper trades -> {path}")
         return path
 
@@ -75,6 +89,7 @@ class Bot:
         with open(self._trade_log, "a", encoding="utf-8") as f:
             f.write(f"{ts},{trade.slug},{trade.asset},{trade.side},{trade.shares},"
                     f"{trade.entry:.4f},{trade.exit:.4f},{trade.pnl:.2f},"
+                    f"{trade.fee:.4f},{trade.slippage:.4f},"
                     f"{trade.reason},{eq:.2f},{self.ledger.cash:.2f},"
                     f"{self.ledger.realized_pnl:.2f},{self.ledger.wins},"
                     f"{self.ledger.losses}\n")
@@ -163,11 +178,28 @@ class Bot:
             self._record_equity()
             print(self.ledger.summary(self.positions.values()))
         feed_state = "ok" if feed_ok else "STALE/waiting"
+        sig = {k: round(v, 4) for k, v in self.feed.vol.snapshot().items()}
         print(f"[status] markets tracked={len(self.markets)} "
               f"open positions={len(self.positions)} feed={feed_state} "
-              f"spot={ {k: round(v, 2) for k, v in self.feed.spot.items()} }")
+              f"spot={ {k: round(v, 2) for k, v in self.feed.spot.items()} } "
+              f"sigma={sig}")
 
     # ------------------------------------------------------------------ #
+    def _entry_cost_estimate(self, market: Market) -> float:
+        """Per-share cost an entry would pay right now: half-spread + slippage.
+
+        Used to expose the *net* edge to cost-aware strategies. A hold-to-expiry
+        trade pays this once on entry (settlement crosses no book), so we model
+        the single entry leg here rather than a full round trip.
+        """
+        half_spread = max(market.yes_spread / 2.0, self.cost_model.spread_floor)
+        impact = price_impact(self.cfg.notional_per_trade, market.liquidity,
+                              self.cost_model)
+        # Polymarket taker fee per share at the entry price: rate * p * (1-p).
+        p = market.yes_price
+        fee = self.cost_model.fee_rate * p * (1.0 - p)
+        return half_spread + impact + fee
+
     def _build_signal(self, market: Market):
         spot = self.feed.spot.get(market.asset)
         if spot is None:
@@ -180,6 +212,8 @@ class Bot:
             no_price=market.no_price,
             time_left=market.t_end - time.time(),
             liquidity=market.liquidity,
+            sigma=self.feed.vol.sigma(market.asset),
+            cost=self._entry_cost_estimate(market),
         )
 
     def _maybe_enter(self, slug: str, market: Market) -> None:
@@ -192,24 +226,60 @@ class Bot:
         if entry is None:
             return
 
-        edge = s.gaussian_edge_up if entry.side == "UP" else s.gaussian_edge_no
-        # Fall back to the strategy's edge_estimate when the model edge is thin
-        # but a pure-delta rule fired (e.g. oracle_lag "strong").
+        # Size on the NET (cost-adjusted) edge so Kelly stakes don't over-bet an
+        # edge that frictions will eat. Fall back to the strategy's edge_estimate
+        # when the model edge is thin but a pure-delta rule fired.
+        edge = s.net_edge_up if entry.side == "UP" else s.net_edge_no
         edge = max(edge, self.strategy.sizing.edge_estimate)
+
+        # Decide the per-trade notional from the account size:
+        #   - small account (equity < SMALL_ACCOUNT_EQUITY, default $20): split
+        #     equity evenly across the max position slots, so each trade is
+        #     equity / max_positions  (e.g. $12 equity, 4 slots -> $3 a trade).
+        #   - otherwise: use the configured NOTIONAL_PER_TRADE (~$5).
+        # Either way we then cap by the cash actually free across the still-open
+        # slots so total collateral can never exceed the account (no negative
+        # cash even after fees). Minimum order is $1 (Polymarket's floor).
+        notional = self.cfg.notional_per_trade
+        if not self.cfg.is_live:
+            slots = max(1, self.risk.max_concurrent_positions)
+            equity = self.ledger.equity(self.positions.values())
+            if equity < self.cfg.small_account_equity:
+                # Small account: split equity across the slots, but never into
+                # sub-$1 orders (Polymarket's floor). Shrink the number of
+                # concurrent positions so each trade still clears the minimum —
+                # e.g. $3.82 funds 3 trades of ~$1.27, not 4 dead $0.95 orders.
+                affordable_slots = max(1, int(equity // MIN_ORDER_USD))
+                slots = min(slots, affordable_slots)
+                notional = equity / slots
+            slots_left = max(1, slots - len(self.positions))
+            budget = self.ledger.cash / slots_left
+            notional = min(notional, budget)
+            if budget < MIN_ORDER_USD:
+                return  # not enough free cash to place even a minimum order
 
         sized = size_order(
             edge=edge,
             price=entry.price,
             kelly_fraction=self.strategy.sizing.kelly_fraction,
-            notional=self.cfg.notional_per_trade,
+            notional=notional,
             small_stake_mode=self.cfg.small_stake_mode,
         )
         if sized is None:
             return  # below $1 minimum and configured to skip
 
+        # Hard affordability guard: collateral + the fees/slippage the fill will
+        # pay must fit inside current cash, so the account never goes negative.
+        if not self.cfg.is_live:
+            est_cost = sized.usd + self._entry_cost_estimate(market) * sized.shares
+            if est_cost > self.ledger.cash:
+                return
+
         token_id = market.token_up if entry.token_key == "up" else market.token_dn
+        asks = market.up_asks if entry.token_key == "up" else market.no_asks
         pos = self.executor.open(slug=slug, asset=market.asset, side=entry.side,
-                                 token_id=token_id, sized=sized)
+                                 token_id=token_id, sized=sized,
+                                 liquidity=market.liquidity, asks=asks)
         if pos is not None:
             self.positions[slug] = pos
             self.risk.on_open(slug)
@@ -221,39 +291,68 @@ class Bot:
         if pos is None:
             return
 
-        # Settlement: once the window has resolved, close at $1.00 (won) or
-        # $0.00 (lost) based on the actual outcome (final spot vs PTB), rather
-        # than a stale book mark. This is what makes paper PnL accurate.
+        # Settlement: once the window has ended, decide the outcome the way the
+        # market actually does — the CLOSE price vs the price-to-beat. We capture
+        # the spot at the instant the window closes (the first tick at/after
+        # t_end) so the outcome uses the *close* price, not a later one. We also
+        # opportunistically check the REAL Polymarket on-chain resolution via the
+        # Gamma API and prefer it when it's posted (it's authoritative but, for
+        # these 5-min markets, usually lags far beyond a useful wait — so the
+        # close-price outcome is what settles in practice).
         if time.time() >= market.t_end:
-            spot = self.feed.spot.get(market.asset)
-            if spot is not None:
-                won = (spot > market.ptb) if pos.side == "UP" else (spot < market.ptb)
-            else:  # no fresh spot — fall back to the last book mark
-                last = market.yes_price if pos.side == "UP" else market.no_price
-                won = last >= 0.5
-            self._exit(slug, pos, 1.0 if won else 0.0,
-                       "resolved-win" if won else "resolved-loss")
+            st = self._await_resolution.get(slug)
+            if st is None:
+                st = {"t": time.time(), "close_spot": self.feed.spot.get(market.asset)}
+                self._await_resolution[slug] = st
+
+            outcome = fetch_resolution(slug)
+            if outcome is not None:
+                won = (outcome == pos.side)
+                src = "resolved"
+            elif time.time() - st["t"] < RESOLUTION_GRACE:
+                return  # brief check for a fast on-chain resolution, then settle
+            else:
+                close_spot = st["close_spot"]
+                if close_spot is None:
+                    close_spot = self.feed.spot.get(market.asset)
+                if close_spot is not None:
+                    won = ((close_spot > market.ptb) if pos.side == "UP"
+                           else (close_spot < market.ptb))
+                else:  # no spot at all — last resort, use the final book mark
+                    last = market.yes_price if pos.side == "UP" else market.no_price
+                    won = last >= 0.5
+                src = "spot-close"
+            self._await_resolution.pop(slug, None)
+            self._exit(slug, pos, market, 1.0 if won else 0.0,
+                       f"{'win' if won else 'loss'}-{src}", settlement=True)
             return
 
         s = self._build_signal(market)
         if s is None:
             return
-        mark = market.yes_price if pos.side == "UP" else market.no_price
+        # Mark-to-market on the BID — what you'd actually receive if you sold now.
+        mark = market.yes_bid if pos.side == "UP" else market.no_bid
         pnl_pct = pos.mark_pnl_pct(mark)
         reason = self.strategy.should_exit(pnl_pct, pos.peak_pnl_pct, s)
         if reason:
-            self._exit(slug, pos, mark, reason)
+            bids = market.up_bids if pos.side == "UP" else market.no_bids
+            self._exit(slug, pos, market, mark, reason, settlement=False, bids=bids)
 
-    def _exit(self, slug: str, pos: Position, exit_price: float, reason: str) -> None:
-        realized = self.executor.close(pos, exit_price, reason)
-        self.risk.record_realized(realized)
+    def _exit(self, slug: str, pos: Position, market: Market, exit_price: float,
+              reason: str, *, settlement: bool, bids=None) -> None:
+        res = self.executor.close(pos, exit_price, reason,
+                                  liquidity=market.liquidity, settlement=settlement,
+                                  bids=bids)
+        self.risk.record_realized(res.realized_usd)
         self.risk.on_close()
         self.positions.pop(slug, None)
         if not self.cfg.is_live:
             trade = Trade(slug=slug, asset=pos.asset, side=pos.side,
-                          shares=pos.shares, entry=pos.entry, exit=exit_price,
-                          pnl=realized, reason=reason)
-            self.ledger.on_close(trade, pos.shares * exit_price)
+                          shares=pos.shares, entry=pos.entry, exit=res.exit_price,
+                          pnl=res.realized_usd, reason=reason,
+                          fee=pos.entry_fee + res.fee_usd,
+                          slippage=pos.entry_slippage + res.slippage_usd)
+            self.ledger.on_close(trade, res.proceeds_usd)
             self._append_trade_log(trade)
             self._record_equity()
             print(self.ledger.summary(self.positions.values()))

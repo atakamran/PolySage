@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass
 
 from .config import Config
+from .costs import CostModel, buy_fill, price_impact, sell_fill, settle_fill
 from .executor import Position
 from .ledger import Ledger, Trade
 from .signals import compute_signal
@@ -70,6 +71,9 @@ class Simulator:
         self.windows = windows
         self.speed = speed  # simulated seconds per real second
         self.rng = random.Random(seed)
+        # Same cost model the real paper path uses, so sim PnL is also realistic.
+        self.cost = CostModel.from_env()
+        self.half_spread = max(self.cost.spread_floor, 0.004)
 
     # ------------------------------------------------------------------ #
     def run(self) -> None:
@@ -125,10 +129,20 @@ class Simulator:
             w.yes = min(0.99, max(0.01, target_yes + noise))
             w.no = round(1.0 - w.yes, 4)
 
-            # The signal the bot actually sees (lagged book price).
+            # The signal the bot actually sees. Treat w.yes as the mid and quote
+            # an ask (what you BUY at) plus a per-share cost so the cost-aware
+            # strategies see a realistic NET edge — just like the live path.
+            up_ask = min(0.999, w.yes + self.half_spread)
+            dn_ask = min(0.999, (1.0 - w.yes) + self.half_spread)
+            # Polymarket taker fee per share at the entry price: rate * p * (1-p).
+            fee_ps = self.cost.fee_rate * up_ask * (1.0 - up_ask)
+            cost = (self.half_spread
+                    + price_impact(self.cfg.notional_per_trade, w.liquidity, self.cost)
+                    + fee_ps)
             s = compute_signal(
-                asset=asset, spot_now=w.spot, ptb=ptb, yes_price=w.yes,
-                no_price=w.no, time_left=time_left, liquidity=w.liquidity,
+                asset=asset, spot_now=w.spot, ptb=ptb, yes_price=up_ask,
+                no_price=dn_ask, time_left=time_left, liquidity=w.liquidity,
+                cost=cost,
             )
 
             if w.pos is None:
@@ -145,49 +159,66 @@ class Simulator:
         if w.pos is not None:
             oracle_close = w.spot * math.exp(self.rng.gauss(0, _ORACLE_NOISE))
             won = (oracle_close > ptb) if w.pos.side == "UP" else (oracle_close < ptb)
-            self._close(w, 1.0 if won else 0.0, "resolved-win" if won else "resolved-loss")
+            self._close(w, 1.0 if won else 0.0,
+                        "resolved-win" if won else "resolved-loss", settlement=True)
 
     # ------------------------------------------------------------------ #
     def _try_enter(self, w: _Window, s) -> None:
         entry = self.strategy.entry(s)
         if entry is None:
             return
-        edge = s.gaussian_edge_up if entry.side == "UP" else s.gaussian_edge_no
+        edge = s.net_edge_up if entry.side == "UP" else s.net_edge_no
         edge = max(edge, self.strategy.sizing.edge_estimate)
         sized = size_order(edge=edge, price=entry.price,
                            kelly_fraction=self.strategy.sizing.kelly_fraction,
                            notional=self.cfg.notional_per_trade,
                            small_stake_mode=self.cfg.small_stake_mode)
-        if sized is None or sized.usd > self.ledger.cash:
+        if sized is None:
+            return
+        # Marketable BUY: cross to the ask (entry.price) and pay slippage.
+        fill = buy_fill(quoted_ask=sized.price, shares=sized.shares,
+                        liquidity=w.liquidity, model=self.cost)
+        usd = fill.notional + fill.fee_usd
+        if usd > self.ledger.cash:
             return
         token = w.slug + ("-up" if entry.token_key == "up" else "-dn")
         w.pos = Position(slug=w.slug, asset=w.asset, side=entry.side,
-                         token_id=token, entry=sized.price, shares=sized.shares,
-                         usd=sized.usd)
-        self.ledger.on_open(sized.usd)
-        print(f"  ENTER {entry.side:4} {w.asset:>4} @ {sized.price:.3f} "
-              f"({sized.shares:.2f}sh ${sized.usd:.2f})  "
+                         token_id=token, entry=fill.price, shares=fill.shares,
+                         usd=usd, quoted_entry=sized.price,
+                         entry_fee=fill.fee_usd, entry_slippage=fill.slippage_usd)
+        self.ledger.on_open(usd)
+        print(f"  ENTER {entry.side:4} {w.asset:>4} @ {fill.price:.3f} "
+              f"({fill.shares:.2f}sh ${usd:.2f})  "
               f"delta={s.oracle_delta * 100:+.2f}% Pup={s.p_up:.2f} t={s.time_left:.0f}s")
 
     def _manage(self, w: _Window, s) -> None:
         pos = w.pos
-        mark = w.yes if pos.side == "UP" else w.no
-        pnl_pct = pos.mark_pnl_pct(mark)
+        # Mark on the BID (what you'd receive if you sold now).
+        bid = max(0.001, (w.yes if pos.side == "UP" else 1.0 - w.yes) - self.half_spread)
+        pnl_pct = pos.mark_pnl_pct(bid)
         reason = self.strategy.should_exit(pnl_pct, pos.peak_pnl_pct, s)
         if reason:
-            self._close(w, mark, reason)
+            self._close(w, bid, reason, settlement=False)
 
-    def _close(self, w: _Window, exit_price: float, reason: str) -> None:
+    def _close(self, w: _Window, exit_price: float, reason: str, *,
+               settlement: bool) -> None:
         pos = w.pos
-        proceeds = pos.shares * exit_price
-        pnl = pos.realized_usd(exit_price)
+        if settlement:
+            fill = settle_fill(shares=pos.shares, won=exit_price >= 0.5, model=self.cost)
+        else:
+            fill = sell_fill(quoted_bid=exit_price, shares=pos.shares,
+                             liquidity=w.liquidity, model=self.cost)
+        proceeds = fill.notional - fill.fee_usd
+        pnl = proceeds - pos.usd
         self.ledger.on_close(
             Trade(slug=pos.slug, asset=pos.asset, side=pos.side, shares=pos.shares,
-                  entry=pos.entry, exit=exit_price, pnl=pnl, reason=reason),
+                  entry=pos.entry, exit=fill.price, pnl=pnl, reason=reason,
+                  fee=pos.entry_fee + fill.fee_usd,
+                  slippage=pos.entry_slippage + fill.slippage_usd),
             proceeds,
         )
         tag = "WIN " if pnl >= 0 else "LOSS"
-        print(f"    EXIT {pos.side:4} {pos.asset:>4} @ {exit_price:.3f}  "
+        print(f"    EXIT {pos.side:4} {pos.asset:>4} @ {fill.price:.3f}  "
               f"{tag} {pnl:+.2f}  ({reason})  -> equity ${self.ledger.equity([]):.2f}")
         w.pos = None
 
@@ -202,6 +233,8 @@ class Simulator:
         print(f" starting bankroll : ${L.starting_cash:.2f}")
         print(f" ending equity     : ${eq:.2f}  ({ret:+.1f}%)")
         print(f" realized PnL      : ${L.realized_pnl:+.2f}")
+        print(f" costs paid        : ${L.total_fees + L.total_slippage:.2f} "
+              f"(fees ${L.total_fees:.2f} + slippage/spread ${L.total_slippage:.2f})")
         print(f" trades            : {L.total}  (W {L.wins} / L {L.losses})")
         print(f" win rate          : {L.win_rate * 100:.1f}%")
         if L.trades:

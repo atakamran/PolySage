@@ -76,13 +76,15 @@ def cmd_watch(cfg: Config) -> None:
                 asset=market.asset, spot_now=spot, ptb=market.ptb,
                 yes_price=market.yes_price, no_price=market.no_price,
                 time_left=market.t_end - now, liquidity=market.liquidity,
+                sigma=feed.vol.sigma(market.asset),
+                cost=max(market.yes_spread / 2.0, 0.004),
             )
             entry = strategy.entry(s)
             flag = f" <== ENTER {entry.side}" if entry else ""
             print(f"{market.asset:>4} t={s.time_left:5.0f}s  "
-                  f"delta={s.oracle_delta * 100:+.3f}%  Pup={s.p_up:.3f}  "
-                  f"yes={s.yes_price:.3f} edgeUP={s.gaussian_edge_up:+.3f} "
-                  f"edgeDN={s.gaussian_edge_no:+.3f}{flag}")
+                  f"delta={s.oracle_delta * 100:+.3f}%  Pup={s.p_up:.3f}  σ={s.sigma:.4f}  "
+                  f"yes={s.yes_price:.3f} netUP={s.net_edge_up:+.3f} "
+                  f"netDN={s.net_edge_no:+.3f}{flag}")
         time.sleep(2)
 
 

@@ -229,8 +229,69 @@ class OracleFusion(Strategy):
         return None
 
 
+# --------------------------------------------------------------------------- #
+# STRATEGY E — oracle_quant  (the recommended default)
+# --------------------------------------------------------------------------- #
+class OracleQuant(Strategy):
+    """Cost- and volatility-aware oracle-lag, held to settlement.
+
+    The honest edge in these markets is a *probability* advantage: when the CEX
+    has already moved but the Polymarket book hasn't fully repriced, the model's
+    P(win) exceeds the price you pay. The cleanest way to harvest that is to buy
+    the under-priced side and HOLD TO EXPIRY, collecting $1.00/$0.00 at
+    resolution — which crosses no exit spread and pays out exactly when the model
+    is right on average.
+
+    Three things make this stricter (and more realistic) than oracle_lag_pro:
+
+      1. **Net edge, not gross.** It fires only when the model edge survives the
+         entry cost (spread + slippage), via `signal.net_edge_*`.
+      2. **Live volatility.** P_up is computed with the per-asset EWMA sigma
+         (see vol.py), so BTC and XRP aren't judged by the same yardstick.
+      3. **Direction confirmation + conviction.** The CEX must actually have
+         moved the right way AND the model must clear a conviction floor, so a
+         thin book quirk alone can't trigger a trade.
+    """
+
+    name = "oracle_quant"
+    # Hold to expiry: only a catastrophic move exits early; settlement does the rest.
+    risk = RiskParams(stop_loss=0.55, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=8, max_positions=4)
+    sizing = SizingParams(kelly_fraction=0.30, edge_estimate=0.04)
+
+    NET_EDGE_MIN = 0.025   # required edge AFTER costs
+    P_CONVICTION = 0.56    # model must be at least this sure of our side
+    PRICE_LO, PRICE_HI = 0.12, 0.88
+    T_LO, T_HI = 20, 275
+    LIQ_MIN = 120.0
+
+    def entry(self, s: Signal) -> Optional[Entry]:
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        # UP
+        if (s.net_edge_up >= self.NET_EDGE_MIN and s.p_up >= self.P_CONVICTION
+                and s.oracle_delta > 0.0 and self.PRICE_LO <= s.yes_price <= self.PRICE_HI):
+            return Entry("UP", "up", s.yes_price)
+        # DOWN — mirror
+        if (s.net_edge_no >= self.NET_EDGE_MIN and s.p_down >= self.P_CONVICTION
+                and s.oracle_delta < 0.0 and self.PRICE_LO <= s.no_price <= self.PRICE_HI):
+            return Entry("DOWN", "dn", s.no_price)
+        return None
+
+    def should_exit(self, pnl_pct, peak_pnl_pct, s):
+        # Hold to settlement. Only bail on a catastrophic adverse move (thesis
+        # broken with the position deeply underwater), or the final-second
+        # safety flatten; otherwise let resolution pay $1/$0.
+        if pnl_pct <= -self.risk.stop_loss:
+            return f"catastrophic_stop ({pnl_pct * 100:.0f}%)"
+        if s.time_left < 5:
+            return "flatten (<5s)"
+        return None
+
+
 _REGISTRY = {
-    s.name: s for s in (FourMinuteRule(), OracleLag(), OracleLagPro(), OracleFusion())
+    s.name: s for s in (FourMinuteRule(), OracleLag(), OracleLagPro(),
+                        OracleFusion(), OracleQuant())
 }
 
 

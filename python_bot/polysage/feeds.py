@@ -16,12 +16,13 @@ import os
 import threading
 import time
 from datetime import datetime, timezone
-from dataclasses import dataclass
-from typing import Dict, List
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
 from .config import BINANCE_SYMBOLS, CLOB_HOST, GAMMA_HOST
+from .vol import VolEstimator
 
 
 # --------------------------------------------------------------------------- #
@@ -46,6 +47,16 @@ class SpotFeed:
         self.source: str = os.getenv("SPOT_SOURCE", "auto").strip().lower()
         self._cc_key = os.getenv("CRYPTOCOMPARE_API_KEY", "").strip()
         self._symbols = {BINANCE_SYMBOLS[a]: a for a in assets}
+        # Live per-asset volatility estimate, fed by every spot tick and read by
+        # the signal core so P_up uses each asset's real, current vol.
+        self.vol = VolEstimator()
+
+    def _record(self, asset: str, price: float) -> None:
+        """Store a fresh spot price and update the volatility estimate."""
+        now = time.time()
+        self.spot[asset] = price
+        self.last_tick_ts = now
+        self.vol.update(asset, price, now)
 
     def start(self) -> None:
         if self.source in ("auto", "binance"):
@@ -66,8 +77,7 @@ class SpotFeed:
                 d = json.loads(message)["data"]
                 asset = self._symbols.get(d["s"].lower())
                 if asset:
-                    self.spot[asset] = float(d["p"])
-                    self.last_tick_ts = time.time()
+                    self._record(asset, float(d["p"]))
             except Exception as exc:
                 print("[binance] parse error:", exc)
 
@@ -101,8 +111,7 @@ class SpotFeed:
                 for a in self.assets:
                     px = data.get(a.upper(), {}).get("USD")
                     if px:
-                        self.spot[a] = float(px)
-                        self.last_tick_ts = time.time()
+                        self._record(a, float(px))
                 if not announced:
                     print("[spot] CryptoCompare fallback feed active.")
                     announced = True
@@ -126,9 +135,20 @@ class Market:
     t_end: int                 # unix ts of window resolution
     token_up: str
     token_dn: str
-    yes_price: float = 0.5     # UP ask
-    no_price: float = 0.5      # DOWN ask
+    yes_price: float = 0.5     # UP ask  (cost to BUY UP)
+    no_price: float = 0.5      # DOWN ask (cost to BUY DOWN)
+    yes_bid: float = 0.5       # UP bid  (proceeds to SELL UP)
+    no_bid: float = 0.5        # DOWN bid (proceeds to SELL DOWN)
     liquidity: float = 0.0
+    # Real CLOB depth, best-first (price, size). None => use modeled fallback.
+    up_asks: Optional[List[Tuple[float, float]]] = None
+    up_bids: Optional[List[Tuple[float, float]]] = None
+    no_asks: Optional[List[Tuple[float, float]]] = None
+    no_bids: Optional[List[Tuple[float, float]]] = None
+
+    @property
+    def yes_spread(self) -> float:
+        return max(0.0, self.yes_price - self.yes_bid)
 
 
 def discover_markets(assets: List[str], spot: Dict[str, float],
@@ -189,6 +209,8 @@ def discover_markets(assets: List[str], spot: Dict[str, float],
                 token_dn=toks[1],
                 yes_price=yes,
                 no_price=round(1.0 - yes, 4),
+                yes_bid=yes,
+                no_bid=round(1.0 - yes, 4),
                 liquidity=float(m.get("liquidityClob") or m.get("liquidity") or 0),
             )
             print(f"[discover] live window {slug}  PTB={spot[asset]:.4f}  "
@@ -197,23 +219,113 @@ def discover_markets(assets: List[str], spot: Dict[str, float],
             print(f"[discover] skip {slug}:", exc)
 
 
-def refresh_book(market: Market) -> None:
-    """Update the Up/Down ask prices from the CLOB /price endpoint.
+def _clob_price(token_id: str, side: str) -> Optional[float]:
+    """Best ask (side=buy) or best bid (side=sell) for a token, or None.
 
-    /price?token_id=<up>&side=buy returns the live best ask for the Up token.
-    Good enough for paper/watch; for LIVE fills, subscribe to the CLOB
-    order-book WebSocket instead of polling REST.
+    Per the Polymarket SDK maintainers, /price is the authoritative touch price
+    (the /book top can briefly go stale), so we anchor the touch to /price.
     """
     try:
         resp = requests.get(
             f"{CLOB_HOST}/price",
-            params={"token_id": market.token_up, "side": "buy"},
+            params={"token_id": token_id, "side": side},
             timeout=3,
         )
         resp.raise_for_status()
-        yes = float(resp.json()["price"])
-        if 0.0 < yes < 1.0:
-            market.yes_price = yes
-            market.no_price = round(1.0 - yes, 4)
+        px = float(resp.json()["price"])
+        return px if 0.0 < px < 1.0 else None
     except Exception:
-        pass  # keep last-known prices on a transient error
+        return None  # keep last-known price on a transient error
+
+
+def _clob_book(token_id: str) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    """Fetch the live CLOB order book; return (asks_best_first, bids_best_first).
+
+    asks_best_first is sorted by price ascending (lowest = best to buy);
+    bids_best_first is sorted by price descending (highest = best to sell).
+    """
+    try:
+        resp = requests.get(f"{CLOB_HOST}/book",
+                            params={"token_id": token_id}, timeout=4)
+        resp.raise_for_status()
+        d = resp.json()
+        asks = [(float(x["price"]), float(x["size"])) for x in d.get("asks", [])]
+        bids = [(float(x["price"]), float(x["size"])) for x in d.get("bids", [])]
+        asks.sort(key=lambda lv: lv[0])           # best ask first (lowest price)
+        bids.sort(key=lambda lv: lv[0], reverse=True)  # best bid first (highest)
+        return asks, bids
+    except Exception:
+        return [], []
+
+
+# Keep only book depth within this distance of the authoritative touch, so a
+# transiently-stale far level (e.g. 0.99/0.01 placeholders) can't pollute fills.
+_DEPTH_BAND = 0.15
+
+
+def refresh_book(market: Market) -> None:
+    """Refresh the UP token's touch prices AND real depth from the live CLOB.
+
+    The touch (best ask/bid) comes from /price (authoritative); the surrounding
+    depth comes from /book so paper fills can WALK the real book for true
+    slippage. The complementary DOWN quotes are derived (a DOWN buy == an UP
+    sell):  DOWN ask = 1 - UP bid,  DOWN bid = 1 - UP ask.
+    """
+    yes_ask = _clob_price(market.token_up, "buy")
+    yes_bid = _clob_price(market.token_up, "sell")
+    if yes_ask is not None:
+        market.yes_price = yes_ask
+    if yes_bid is not None:
+        market.yes_bid = yes_bid
+    if market.yes_bid > market.yes_price:  # coherence across two polls
+        market.yes_bid = market.yes_price
+    market.no_price = round(1.0 - market.yes_bid, 4)
+    market.no_bid = round(1.0 - market.yes_price, 4)
+
+    asks, bids = _clob_book(market.token_up)
+    # Anchor depth to the authoritative touch and drop stale far levels.
+    up_asks = [(p, s) for p, s in asks
+               if market.yes_price - 1e-9 <= p <= market.yes_price + _DEPTH_BAND]
+    up_bids = [(p, s) for p, s in bids
+               if market.yes_bid - _DEPTH_BAND <= p <= market.yes_bid + 1e-9]
+    market.up_asks = up_asks or None
+    market.up_bids = up_bids or None
+    # DOWN depth = mirror of UP: buying DOWN consumes UP bids, selling DOWN hits UP asks.
+    market.no_asks = ([(round(1.0 - p, 4), s) for p, s in up_bids] or None) if up_bids else None
+    market.no_bids = ([(round(1.0 - p, 4), s) for p, s in up_asks] or None) if up_asks else None
+
+
+def fetch_resolution(slug: str) -> Optional[str]:
+    """Look up the REAL Polymarket outcome of a (now-ended) window by slug.
+
+    Returns "UP", "DOWN", or None if it has not resolved yet. We read the
+    market's `outcomePrices` and treat ~[1,0]/[0,1] as decided. NOTE: for these
+    5-minute crypto markets UMA resolution often lags well beyond a useful wait
+    (outcomePrices can sit near the last trade for minutes), so this is used as
+    the *preferred, authoritative-when-available* source while the bot settles in
+    practice on the close-price outcome captured at t_end. Authoritative if a
+    long-running bot revisits, or when Polymarket posts faster.
+    """
+    try:
+        resp = requests.get(f"{GAMMA_HOST}/events", params={"slug": slug}, timeout=8)
+        resp.raise_for_status()
+        events = resp.json()
+    except Exception:
+        return None
+    for ev in events:
+        if ev.get("slug") != slug:
+            continue
+        markets = ev.get("markets") or []
+        if not markets:
+            return None
+        try:
+            prices = json.loads(markets[0].get("outcomePrices") or "[]")
+            up = float(prices[0])
+        except (ValueError, IndexError, TypeError):
+            return None
+        if up >= 0.99:
+            return "UP"
+        if up <= 0.01:
+            return "DOWN"
+        return None  # not decisively resolved yet
+    return None

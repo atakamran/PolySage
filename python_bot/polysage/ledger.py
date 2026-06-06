@@ -24,6 +24,8 @@ class Trade:
     exit: float
     pnl: float
     reason: str
+    fee: float = 0.0          # total explicit fee paid on this round trip
+    slippage: float = 0.0     # total spread+impact cost on this round trip
 
 
 @dataclass
@@ -33,6 +35,8 @@ class Ledger:
     realized_pnl: float = 0.0
     wins: int = 0
     losses: int = 0
+    total_fees: float = 0.0
+    total_slippage: float = 0.0
     trades: List[Trade] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -45,6 +49,8 @@ class Ledger:
     def on_close(self, trade: Trade, proceeds_usd: float) -> None:
         self.cash += proceeds_usd
         self.realized_pnl += trade.pnl
+        self.total_fees += trade.fee
+        self.total_slippage += trade.slippage
         self.trades.append(trade)
         if trade.pnl >= 0:
             self.wins += 1
@@ -80,6 +86,8 @@ class Ledger:
                 "realized_pnl": round(self.realized_pnl, 4),
                 "wins": self.wins,
                 "losses": self.losses,
+                "total_fees": round(self.total_fees, 4),
+                "total_slippage": round(self.total_slippage, 4),
                 "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             }, f, indent=2)
         os.replace(tmp, path)  # atomic — never leaves a half-written file
@@ -94,6 +102,8 @@ class Ledger:
             led.realized_pnl = float(d.get("realized_pnl", 0.0))
             led.wins = int(d.get("wins", 0))
             led.losses = int(d.get("losses", 0))
+            led.total_fees = float(d.get("total_fees", 0.0))
+            led.total_slippage = float(d.get("total_slippage", 0.0))
             led.cash = led.starting_cash + led.realized_pnl
             return led
         except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError):
@@ -102,7 +112,8 @@ class Ledger:
     def summary(self, positions) -> str:
         eq = self.equity(positions)
         ret = (eq - self.starting_cash) / self.starting_cash * 100 if self.starting_cash else 0.0
+        costs = self.total_fees + self.total_slippage
         return (f"[account] equity ${eq:.2f} | cash ${self.cash:.2f} | "
                 f"open {len(list(positions))} | realized ${self.realized_pnl:+.2f} "
                 f"({ret:+.1f}%) | W/L {self.wins}/{self.losses} "
-                f"(WR {self.win_rate * 100:.0f}%)")
+                f"(WR {self.win_rate * 100:.0f}%) | costs ${costs:.2f}")
