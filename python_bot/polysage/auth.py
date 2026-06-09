@@ -27,7 +27,8 @@ from .config import CLOB_HOST, Config
 _SIG_TYPE_NAMES = {
     0: "MetaMask / raw EOA",
     1: "POLY_PROXY (Polymarket proxy wallet)",
-    2: "POLY_GNOSIS_SAFE (email/Magic 'deposit wallet' — usually this)",
+    2: "POLY_GNOSIS_SAFE (older email/Magic 'deposit wallet')",
+    3: "POLY_1271 (email/Gmail/Magic deposit wallet — usually this)",
 }
 
 
@@ -40,11 +41,10 @@ def build_live_client(cfg: Config):
           f"({_SIG_TYPE_NAMES.get(cfg.signature_type, '?')})")
     print(f"[auth] funder (collateral holder) = {cfg.funder}")
 
-    if cfg.signature_type in (1, 2):
+    if cfg.signature_type in (1, 2, 3):
         print("[auth] NOTE: if orders are rejected with a signature/'does not "
-              "match' error, try the other proxy type (1<->2). If BOTH fail, this "
-              "wallet likely needs ERC-1271 signing the stock library can't do — "
-              "use a MetaMask/EOA wallet (type 0). Verify a $1 order fills first.")
+              "match' error, try a different proxy type (3 for email/Gmail/Magic, "
+              "1 or 2 for older proxy/Safe wallets). Verify a $1 order fills first.")
 
     client = ClobClient(
         host=CLOB_HOST,

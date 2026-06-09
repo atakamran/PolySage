@@ -135,15 +135,6 @@ class Config:
             hard_floor=_get_float("HARD_FLOOR", 0.0),
             realistic_fills=_get("REALISTIC_FILLS", "true").lower() not in ("0", "false", "no"),
         )
-        # Email/Gmail (Magic) accounts are often labelled signature_type 3
-        # (ERC-1271 / POLY_1271), which py-clob-client CANNOT sign. The signable
-        # equivalent for those deposit wallets is type 2 (POLY_GNOSIS_SAFE), so
-        # we auto-fall back to 2 instead of refusing to start. (Try 1 if 2 fails.)
-        if cfg.signature_type == 3:
-            print("[config] POLY_SIGNATURE_TYPE=3 (email/Magic ERC-1271) is not "
-                  "signable by py-clob-client; using type 2 (POLY_GNOSIS_SAFE) "
-                  "instead. If orders are rejected, try POLY_SIGNATURE_TYPE=1.")
-            cfg.signature_type = 2
         cfg.validate()
         return cfg
 
@@ -164,12 +155,10 @@ class Config:
                 raise ValueError("LIVE mode requires POLY_PRIVATE_KEY")
             if not self.funder:
                 raise ValueError("LIVE mode requires POLY_FUNDER (collateral address)")
-            if self.signature_type not in (0, 1, 2):
+            if self.signature_type not in (0, 1, 2, 3):
                 raise ValueError(
-                    f"POLY_SIGNATURE_TYPE={self.signature_type} is not supported by "
-                    "py-clob-client, which only signs types 0 (EOA/MetaMask), "
-                    "1 (POLY_PROXY) or 2 (POLY_GNOSIS_SAFE). Email/Magic 'deposit "
-                    "wallet' accounts are usually 2 (try 2 first, then 1). Type 3 "
-                    "(ERC-1271/7739) is NOT signable by this library — use a "
-                    "MetaMask/EOA wallet (type 0) if neither 1 nor 2 works."
+                    f"POLY_SIGNATURE_TYPE={self.signature_type} is invalid. Use 0 "
+                    "(EOA/MetaMask), 1 (POLY_PROXY), 2 (POLY_GNOSIS_SAFE) or 3 "
+                    "(POLY_1271 — email/Gmail/Magic deposit wallets). For an "
+                    "email/Gmail login the correct value is almost always 3."
                 )
