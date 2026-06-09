@@ -21,6 +21,22 @@ def trunc(value: float, decimals: int) -> float:
     return math.floor(value * factor) / factor
 
 
+def tiered_notional(equity: float, pct: float, cap: float) -> float:
+    """Equity-tiered ('ladder') per-trade notional.
+
+    Risk `pct` of current equity, then clamp to [MIN_ORDER_USD, cap]. This is
+    the scaling rule "bigger wallet -> bigger trade, but never past the cap":
+        $15 -> 3% = $0.45 -> floored to $1.00
+        $100 -> 3% = $3.00
+        $200 -> 3% = $6.00 -> capped to $5.00
+    When pct <= 0 the ladder is disabled and the caller's flat notional is used.
+    """
+    if pct <= 0:
+        return cap
+    raw = equity * pct
+    return max(MIN_ORDER_USD, min(raw, cap))
+
+
 @dataclass
 class Sized:
     usd: float       # collateral spent (2dp)
@@ -37,12 +53,20 @@ def quarter_kelly_usd(*, edge: float, price: float, kelly_fraction: float,
 
 
 def size_order(*, edge: float, price: float, kelly_fraction: float,
-               notional: float, small_stake_mode: str) -> Optional[Sized]:
+               notional: float, small_stake_mode: str,
+               min_shares: float = 0.0) -> Optional[Sized]:
     """Turn an edge + price into a concrete (usd, shares) order, or None to skip.
 
     `notional` anchors the Kelly bankroll: bankroll = notional / 0.02 so the 2%
-    cap lands on `notional` itself. Returns None when the sized stake is below
-    the $1 minimum and small_stake_mode == "skip".
+    cap lands on `notional` itself.
+
+    `min_shares` is the market's minimum order SIZE in shares (Polymarket's
+    `orderMinSize`, e.g. 5 on the 5-min up/down markets). Polymarket rejects any
+    order below it ("Invalid order inputs"), so we bump the order up to it — which
+    means the real minimum trade on those markets is ~min_shares*price dollars
+    (e.g. 5 * $0.50 = $2.50), NOT $1. In "skip" mode we instead return None.
+
+    Returns None when the order can't meet the minimums and mode == "skip".
     """
     bankroll = notional / 0.02
     usd = quarter_kelly_usd(edge=edge, price=price,
@@ -57,11 +81,21 @@ def size_order(*, edge: float, price: float, kelly_fraction: float,
     usd = trunc(usd, 2)
     shares = trunc(usd / price, 4)
 
-    # Final guard: make sure rounding didn't drop us under the minimum.
+    # Enforce the market's minimum SHARE size (orderMinSize). Bump up to it in
+    # floor mode; skip the trade otherwise. This is what was rejecting live $1
+    # orders: ~2 shares < the 5-share market minimum.
+    if min_shares and shares < min_shares:
+        if small_stake_mode == "skip":
+            return None
+        shares = min_shares
+        usd = trunc(shares * price, 2)
+
+    # Final guard: make sure rounding didn't drop us under the $1 minimum.
     if shares * price < MIN_ORDER_USD:
         if small_stake_mode == "skip":
             return None
-        shares = trunc(MIN_ORDER_TARGET / price, 4)
+        floor_shares = max(min_shares, trunc(MIN_ORDER_TARGET / price, 4))
+        shares = floor_shares
         usd = trunc(shares * price, 2)
 
     return Sized(usd=trunc(shares * price, 2), shares=shares, price=price)

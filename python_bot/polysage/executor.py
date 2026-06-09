@@ -254,3 +254,26 @@ class Executor:
             return float(self.client.get_price(token_id, "SELL")["price"])
         except Exception:
             return None
+
+    def live_collateral_usd(self) -> Optional[float]:
+        """Real on-chain USDC collateral balance, in dollars. None on error.
+
+        This is the source of truth for live account-level stops (e.g. the hard
+        floor). The CLOB SDK reports the balance in USDC base units (6 decimals),
+        so we divide by 1e6. Any failure returns None so the caller can decide
+        whether to skip the check (and keep the last known good value) rather
+        than act on a bad read.
+        """
+        if self.client is None:
+            return None
+        try:
+            from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            resp = self.client.get_balance_allowance(params)
+            raw = resp.get("balance") if isinstance(resp, dict) else None
+            if raw is None:
+                return None
+            return float(raw) / 1_000_000.0
+        except Exception as exc:
+            print("[live] balance read failed:", exc)
+            return None

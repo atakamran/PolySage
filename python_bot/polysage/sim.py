@@ -32,7 +32,8 @@ from .costs import CostModel, buy_fill, price_impact, sell_fill, settle_fill
 from .executor import Position
 from .ledger import Ledger, Trade
 from .signals import compute_signal
-from .sizing import size_order
+from .risk import RiskManager
+from .sizing import size_order, tiered_notional
 from .strategies import get_strategy
 
 # Rough starting prices just to make the logs look real; only % moves matter.
@@ -47,6 +48,9 @@ _BASE_PRICE = {"btc": 68000.0, "eth": 3500.0, "sol": 165.0,
 _STEP_VOL = 0.00055
 _REVERT = 0.010
 _ORACLE_NOISE = 0.0008
+# Real Polymarket minimum order size on the 5-min up/down markets (orderMinSize).
+# Mirrors the live constraint so paper can't pretend sub-5-share trades exist.
+_MIN_ORDER_SHARES = 5.0
 
 
 @dataclass
@@ -74,6 +78,19 @@ class Simulator:
         # Same cost model the real paper path uses, so sim PnL is also realistic.
         self.cost = CostModel.from_env()
         self.half_spread = max(self.cost.spread_floor, 0.004)
+        # Same account-level stops as the live/paper bot, so the sim validates
+        # the ladder + profit-target / trailing / hard-floor rules end to end.
+        self.risk = RiskManager(
+            daily_loss_limit=cfg.daily_loss_limit,
+            max_concurrent_positions=cfg.max_concurrent_positions,
+            cooldown_secs=0,
+            starting_equity=cfg.paper_bankroll,
+            profit_target=cfg.profit_target,
+            trailing_arm_pct=cfg.trailing_arm_pct,
+            trailing_giveback_pct=cfg.trailing_giveback_pct,
+            hard_floor=cfg.hard_floor,
+        )
+        self._stopped: str | None = None
 
     # ------------------------------------------------------------------ #
     def run(self) -> None:
@@ -84,6 +101,13 @@ class Simulator:
         print("=" * 68)
 
         for i in range(1, self.windows + 1):
+            # Account-level stops: once tripped, stop opening trades and end.
+            stop = self.risk.equity_stop(self.ledger.equity([]))
+            if stop:
+                self._stopped = stop
+                print(f"\n[risk] {stop} at equity ${self.ledger.equity([]):.2f} "
+                      f"— stopping the run.")
+                break
             self._run_window(i)
             if i % 10 == 0:
                 eq = self.ledger.equity([])
@@ -169,10 +193,19 @@ class Simulator:
             return
         edge = s.net_edge_up if entry.side == "UP" else s.net_edge_no
         edge = max(edge, self.strategy.sizing.edge_estimate)
+        # Equity-tiered ladder (same rule as the live/paper bot): risk a % of
+        # current equity, clamped to [$1, MAX_NOTIONAL]. 0 falls back to flat.
+        if self.cfg.risk_per_trade_pct > 0:
+            notional = tiered_notional(self.ledger.equity([]),
+                                       self.cfg.risk_per_trade_pct,
+                                       self.cfg.max_notional)
+        else:
+            notional = min(self.cfg.notional_per_trade, self.cfg.max_notional)
         sized = size_order(edge=edge, price=entry.price,
                            kelly_fraction=self.strategy.sizing.kelly_fraction,
-                           notional=self.cfg.notional_per_trade,
-                           small_stake_mode=self.cfg.small_stake_mode)
+                           notional=notional,
+                           small_stake_mode=self.cfg.small_stake_mode,
+                           min_shares=_MIN_ORDER_SHARES)
         if sized is None:
             return
         # Marketable BUY: cross to the ask (entry.price) and pay slippage.
@@ -237,6 +270,8 @@ class Simulator:
               f"(fees ${L.total_fees:.2f} + slippage/spread ${L.total_slippage:.2f})")
         print(f" trades            : {L.total}  (W {L.wins} / L {L.losses})")
         print(f" win rate          : {L.win_rate * 100:.1f}%")
+        if self._stopped:
+            print(f" stopped by        : {self._stopped}")
         if L.trades:
             best = max(L.trades, key=lambda t: t.pnl)
             worst = min(L.trades, key=lambda t: t.pnl)

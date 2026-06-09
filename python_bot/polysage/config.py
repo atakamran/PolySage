@@ -81,6 +81,26 @@ class Config:
     max_concurrent_positions: int = 4
     small_stake_mode: str = "floor"  # "floor" | "skip"
 
+    # --- Equity-tiered position sizing (the "ladder") --------------------
+    # Risk this fraction of current EQUITY per trade (e.g. 0.03 = 3%), then
+    # clamp to [$1 Polymarket minimum, max_notional]. So $15 -> ~$0.45 floored
+    # to $1; $100 -> $3; $200 -> $5 (cap). Set risk_per_trade_pct=0 to fall back
+    # to the flat NOTIONAL_PER_TRADE.
+    risk_per_trade_pct: float = 0.03
+    max_notional: float = 5.0  # hard cap on any single trade's notional
+
+    # --- Account-level stops (paper mode; checked on equity every loop) ---
+    # Auto-stop + let open trades settle, then exit, once equity reaches this.
+    # 0 disables. (Your "$500 auto-close" target.)
+    profit_target: float = 0.0
+    # Trailing high-water stop. Arms only after equity is +arm_pct above the
+    # session start ("don't trigger the first time"); once armed, stops if
+    # equity falls giveback_pct below its peak. 0 giveback disables.
+    trailing_arm_pct: float = 0.50       # arm after +50%
+    trailing_giveback_pct: float = 0.0   # 0 = disabled; e.g. 0.30 = give back 30%
+    # Absolute ruin floor: stop everything if equity drops to/below this. 0 off.
+    hard_floor: float = 0.0
+
     # Paper-realism toggle. When True (default), paper fills pay the modeled
     # spread + slippage + fee from costs.py, matching live frictions. Set False
     # only to reproduce the old "optimistic" fills.
@@ -107,8 +127,23 @@ class Config:
             daily_loss_limit=_get_float("DAILY_LOSS_LIMIT", -5.0),
             max_concurrent_positions=_get_int("MAX_CONCURRENT_POSITIONS", 4),
             small_stake_mode=_get("SMALL_STAKE_MODE", "floor").lower(),
+            risk_per_trade_pct=_get_float("RISK_PER_TRADE_PCT", 0.03),
+            max_notional=_get_float("MAX_NOTIONAL", 5.0),
+            profit_target=_get_float("PROFIT_TARGET", 0.0),
+            trailing_arm_pct=_get_float("TRAILING_ARM_PCT", 0.50),
+            trailing_giveback_pct=_get_float("TRAILING_GIVEBACK_PCT", 0.0),
+            hard_floor=_get_float("HARD_FLOOR", 0.0),
             realistic_fills=_get("REALISTIC_FILLS", "true").lower() not in ("0", "false", "no"),
         )
+        # Email/Gmail (Magic) accounts are often labelled signature_type 3
+        # (ERC-1271 / POLY_1271), which py-clob-client CANNOT sign. The signable
+        # equivalent for those deposit wallets is type 2 (POLY_GNOSIS_SAFE), so
+        # we auto-fall back to 2 instead of refusing to start. (Try 1 if 2 fails.)
+        if cfg.signature_type == 3:
+            print("[config] POLY_SIGNATURE_TYPE=3 (email/Magic ERC-1271) is not "
+                  "signable by py-clob-client; using type 2 (POLY_GNOSIS_SAFE) "
+                  "instead. If orders are rejected, try POLY_SIGNATURE_TYPE=1.")
+            cfg.signature_type = 2
         cfg.validate()
         return cfg
 
@@ -129,5 +164,12 @@ class Config:
                 raise ValueError("LIVE mode requires POLY_PRIVATE_KEY")
             if not self.funder:
                 raise ValueError("LIVE mode requires POLY_FUNDER (collateral address)")
-            if self.signature_type not in (0, 1, 2, 3):
-                raise ValueError("POLY_SIGNATURE_TYPE must be 0, 1, 2 or 3")
+            if self.signature_type not in (0, 1, 2):
+                raise ValueError(
+                    f"POLY_SIGNATURE_TYPE={self.signature_type} is not supported by "
+                    "py-clob-client, which only signs types 0 (EOA/MetaMask), "
+                    "1 (POLY_PROXY) or 2 (POLY_GNOSIS_SAFE). Email/Magic 'deposit "
+                    "wallet' accounts are usually 2 (try 2 first, then 1). Type 3 "
+                    "(ERC-1271/7739) is NOT signable by this library — use a "
+                    "MetaMask/EOA wallet (type 0) if neither 1 nor 2 works."
+                )

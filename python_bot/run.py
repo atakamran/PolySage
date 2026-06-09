@@ -92,6 +92,35 @@ def cmd_trade(cfg: Config) -> None:
     Bot(cfg).start()
 
 
+def cmd_balance(cfg: Config) -> None:
+    """READ-ONLY: print the live on-chain USDC collateral balance, then exit.
+
+    Places no orders and starts no trading loop — it only authenticates and
+    queries the balance, so it's safe to run for verifying live credentials
+    without flipping MODE=live.
+    """
+    if not cfg.private_key or not cfg.funder:
+        print("[balance] need both POLY_PRIVATE_KEY and POLY_FUNDER set in .env")
+        if not cfg.funder:
+            print("  POLY_FUNDER is empty — it's your public 0x deposit/proxy "
+                  "address from the Polymarket Deposit screen (not a secret).")
+        return
+    from polysage.auth import build_live_client
+    from polysage.executor import Executor
+
+    try:
+        client = build_live_client(cfg)
+    except Exception as exc:
+        print(f"[balance] could not build live client: {exc}")
+        return
+    bal = Executor("live", client).live_collateral_usd()
+    if bal is None:
+        print("[balance] could not read balance (see any errors above). "
+              "Check POLY_FUNDER and POLY_SIGNATURE_TYPE match your login.")
+    else:
+        print(f"[balance] USDC collateral: ${bal:.2f}   (funder {cfg.funder})")
+
+
 def cmd_reset(cfg: Config) -> None:
     """Reset the persistent paper account back to the starting bankroll."""
     import os
@@ -141,6 +170,8 @@ def main() -> int:
             cmd_sim(cfg, args)
         elif command == "watch":
             cmd_watch(cfg)
+        elif command == "balance":
+            cmd_balance(cfg)
         elif command in ("trade", "run"):
             cmd_trade(cfg)
         else:

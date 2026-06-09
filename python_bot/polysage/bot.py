@@ -7,6 +7,7 @@ only difference is the executor and whether a live ClobClient was built.
 from __future__ import annotations
 
 import os
+import signal
 import threading
 import time
 from datetime import datetime, timezone
@@ -21,7 +22,7 @@ from .feeds import (BinanceFeed, Market, discover_markets, fetch_resolution,
 from .ledger import Ledger, Trade
 from .risk import RiskManager
 from .signals import compute_signal
-from .sizing import MIN_ORDER_USD, size_order
+from .sizing import MIN_ORDER_USD, size_order, tiered_notional
 from .strategies import get_strategy
 
 # Brief window to catch a fast on-chain resolution before settling on the
@@ -54,12 +55,24 @@ class Bot:
             self._trade_log = self._init_trade_log()
             self._equity_chart = self._trade_log.replace(
                 "paper_trades_", "equity_").replace(".csv", ".html")
+        # Equity reference for the account-level stops: where this account
+        # stands right now (cash, no positions open yet). For a continued paper
+        # account that's starting_cash + saved realized PnL.
+        start_equity = self.ledger.cash if not cfg.is_live else cfg.paper_bankroll
         self.risk = RiskManager(
             daily_loss_limit=cfg.daily_loss_limit,
             max_concurrent_positions=min(cfg.max_concurrent_positions,
                                          self.strategy.risk.max_positions),
             cooldown_secs=self.strategy.risk.cooldown_secs,
+            starting_equity=start_equity,
+            profit_target=cfg.profit_target,
+            trailing_arm_pct=cfg.trailing_arm_pct,
+            trailing_giveback_pct=cfg.trailing_giveback_pct,
+            hard_floor=cfg.hard_floor,
         )
+        # Set True by the first Ctrl+C (or an account-level stop): stop opening
+        # new trades, let any open ones run to their exit/settlement, then quit.
+        self._shutdown = False
 
         client = None
         if cfg.is_live:
@@ -68,6 +81,21 @@ class Bot:
         self.cost_model = CostModel.from_env()
         self.executor = Executor(cfg.mode, client, cost_model=self.cost_model,
                                  realistic=cfg.realistic_fills)
+        # Last known good LIVE collateral balance (USDC). Seeds the live stops'
+        # equity reference and is refreshed every loop; survives a transient read
+        # failure so a bad API read can't spuriously trip a stop.
+        self._live_cash = None
+        if cfg.is_live:
+            bal = self.executor.live_collateral_usd()
+            if bal is not None:
+                self._live_cash = bal
+                self.risk.starting_equity = bal
+                self.risk.peak_equity = bal
+                print(f"[live] starting USDC balance: ${bal:.2f} "
+                      f"(stops reference this real balance)")
+            else:
+                print("[live] WARNING: could not read starting balance; "
+                      "account-level stops will use the first good read instead.")
 
     def _init_trade_log(self) -> str:
         data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -127,11 +155,31 @@ class Bot:
                 print(f" live equity chart: {self._equity_chart}")
         print("=" * 64)
 
+        self._install_sigint_handler()
         self._record_equity()
         self.feed.start()
         threading.Thread(target=self._discovery_loop, daemon=True).start()
         time.sleep(3)  # let the first spot ticks + discovery land
         self._main_loop()
+
+    def _install_sigint_handler(self) -> None:
+        """Graceful Ctrl+C: first press stops opening new trades and lets any
+        open ones settle, then exits; a second press force-quits immediately."""
+        def _on_sigint(signum, frame):
+            if self._shutdown:  # second Ctrl+C -> hard exit
+                raise KeyboardInterrupt
+            self._shutdown = True
+            n = len(self.positions)
+            if n == 0:
+                print("\n[shutdown] Ctrl+C — no open trades, exiting now.")
+            else:
+                print(f"\n[shutdown] Ctrl+C — {n} open trade(s) will be held to "
+                      f"their exit/settlement; no new trades will open. "
+                      f"Press Ctrl+C again to force-quit.")
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+        except (ValueError, OSError):
+            pass  # not on the main thread (e.g. under some test harnesses)
 
     def _discovery_loop(self) -> None:
         while True:
@@ -148,25 +196,104 @@ class Bot:
     # ------------------------------------------------------------------ #
     def _main_loop(self) -> None:
         while True:
+            # Graceful shutdown: once flagged (Ctrl+C or an account stop) we open
+            # no new trades and just manage the open ones; when the last position
+            # settles we save and exit.
+            if self._shutdown and not self.positions:
+                print("[shutdown] all positions closed — exiting.")
+                if not self.cfg.is_live:
+                    try:
+                        self.ledger.save(self._state_path)
+                    except Exception as exc:
+                        print("[state] save error:", exc)
+                return
+
             feed_ok = (self.feed.last_tick_ts > 0
                        and not self.risk.feed_is_stale(self.feed.last_tick_ts))
-            if self.risk.daily_stop_hit():
+
+            # Account-level (equity) stops. Paper tracks a virtual ledger; live
+            # reads the REAL on-chain USDC balance + open position marks.
+            eq = None
+            if not self._shutdown:
+                if not self.cfg.is_live:
+                    eq = self.ledger.equity(self.positions.values())
+                else:
+                    eq = self._live_equity()
+                    # Never act on a never-read balance (would look like $0 and
+                    # falsely trip the floor). Skip until we get one good read.
+                    if self._live_cash is None:
+                        eq = None
+            if eq is not None and not self._shutdown:
+                stop = self.risk.equity_stop(eq)
+                if stop:
+                    self._shutdown = True
+                    is_floor = stop.startswith("hard-floor")
+                    if is_floor and self.positions:
+                        # Capital preservation: get OUT now, don't wait to settle.
+                        print(f"[risk] {stop} at equity ${eq:.2f} — closing all "
+                              f"open trades NOW and halting (no new trades).")
+                        self._force_close_all(f"hard-floor-exit (${eq:.2f})")
+                    else:
+                        print(f"[risk] {stop} at equity ${eq:.2f} — stopping. Open "
+                              f"trades will settle, then the bot exits.")
+
+            if self.risk.daily_stop_hit() and not self._shutdown:
                 print(f"[risk] daily stop hit (pnl {self.risk.day_pnl:.2f}); pausing.")
                 time.sleep(30)
                 continue
 
+            allow_entries = (feed_ok and not self._shutdown
+                             and not self.risk.daily_stop_hit())
             for slug in list(self.markets):
                 market = self.markets.get(slug)  # may be pruned by the discovery
                 if market is None:               # thread between snapshot and read
                     continue
                 refresh_book(market)
                 self._manage(slug, market)
-                if (feed_ok and slug not in self.positions
+                if (allow_entries and slug not in self.positions
                         and time.time() < market.t_end):
                     self._maybe_enter(slug, market)
 
             self._heartbeat(feed_ok)
             time.sleep(1.0)
+
+    def _live_equity(self) -> float:
+        """Live account equity = real USDC balance + marked value of open
+        positions. Refreshes the cached balance; on a failed read it keeps the
+        last known good value so a transient API error can't trip a stop."""
+        bal = self.executor.live_collateral_usd()
+        if bal is not None:
+            self._live_cash = bal
+        cash = self._live_cash if self._live_cash is not None else 0.0
+        open_val = sum(p.shares * p.last_mark for p in self.positions.values())
+        return cash + open_val
+
+    def _account_equity_cash(self):
+        """Return (equity, free_cash) for sizing, unified across modes.
+
+        paper -> virtual ledger. live -> real USDC balance (+ open marks for
+        equity). In live, a failed balance read returns (None, None) so the
+        caller falls back to a safe flat notional instead of trusting a guess.
+        """
+        if not self.cfg.is_live:
+            return (self.ledger.equity(self.positions.values()), self.ledger.cash)
+        eq = self._live_equity()
+        if self._live_cash is None:
+            return (None, None)
+        return (eq, self._live_cash)
+
+    def _force_close_all(self, reason: str) -> None:
+        """Immediately flatten every open position (used when a hard stop fires
+        and we want OUT now rather than waiting for settlement)."""
+        for slug in list(self.positions):
+            pos = self.positions.get(slug)
+            market = self.markets.get(slug)
+            if pos is None or market is None:
+                continue
+            refresh_book(market)
+            mark = market.yes_bid if pos.side == "UP" else market.no_bid
+            bids = market.up_bids if pos.side == "UP" else market.no_bids
+            self._exit(slug, pos, market, mark, reason, settlement=False, bids=bids)
 
     def _heartbeat(self, feed_ok: bool) -> None:
         """Every ~30s print account equity + a feed/market status line."""
@@ -177,6 +304,18 @@ class Bot:
         if not self.cfg.is_live:
             self._record_equity()
             print(self.ledger.summary(self.positions.values()))
+        else:
+            eq, cash = self._account_equity_cash()
+            if eq is not None:
+                ref = self.risk.starting_equity
+                ret = (eq - ref) / ref * 100 if ref else 0.0
+                print(f"[account] LIVE equity ${eq:.2f} | USDC ${cash:.2f} | "
+                      f"open {len(self.positions)} | start ${ref:.2f} "
+                      f"({ret:+.1f}%) | peak ${self.risk.peak_equity:.2f} | "
+                      f"day PnL ${self.risk.day_pnl:+.2f}")
+            else:
+                print("[account] LIVE balance unreadable this cycle "
+                      "(using last known value for stops).")
         feed_state = "ok" if feed_ok else "STALE/waiting"
         sig = {k: round(v, 4) for k, v in self.feed.vol.snapshot().items()}
         print(f"[status] markets tracked={len(self.markets)} "
@@ -232,28 +371,33 @@ class Bot:
         edge = s.net_edge_up if entry.side == "UP" else s.net_edge_no
         edge = max(edge, self.strategy.sizing.edge_estimate)
 
-        # Decide the per-trade notional from the account size:
-        #   - small account (equity < SMALL_ACCOUNT_EQUITY, default $20): split
-        #     equity evenly across the max position slots, so each trade is
-        #     equity / max_positions  (e.g. $12 equity, 4 slots -> $3 a trade).
-        #   - otherwise: use the configured NOTIONAL_PER_TRADE (~$5).
-        # Either way we then cap by the cash actually free across the still-open
-        # slots so total collateral can never exceed the account (no negative
-        # cash even after fees). Minimum order is $1 (Polymarket's floor).
-        notional = self.cfg.notional_per_trade
-        if not self.cfg.is_live:
+        # Position sizing — IDENTICAL logic for paper and live; only the source
+        # of "equity" and "free cash" differs:
+        #   - paper: virtual ledger (cash + marked open positions).
+        #   - live : REAL on-chain USDC balance + marked open positions.
+        # The equity-tiered ladder risks RISK_PER_TRADE_PCT of equity, clamped to
+        # [$1, MAX_NOTIONAL] (bigger wallet -> bigger trade, never past the cap;
+        # set the pct to 0 to fall back to the flat NOTIONAL_PER_TRADE). We then
+        # spread free cash across the still-open slots so concurrent trades can't
+        # overspend the account, and a final affordability guard keeps cash >= 0.
+        equity, cash = self._account_equity_cash()
+
+        if equity is None or cash is None:
+            # Live balance unreadable: fall back to the flat capped notional and
+            # skip the cash-budget math (we can't trust a number we don't have).
+            notional = min(self.cfg.notional_per_trade, self.cfg.max_notional)
+        else:
+            if self.cfg.risk_per_trade_pct > 0:
+                notional = tiered_notional(equity, self.cfg.risk_per_trade_pct,
+                                           self.cfg.max_notional)
+            else:
+                notional = min(self.cfg.notional_per_trade, self.cfg.max_notional)
+
             slots = max(1, self.risk.max_concurrent_positions)
-            equity = self.ledger.equity(self.positions.values())
-            if equity < self.cfg.small_account_equity:
-                # Small account: split equity across the slots, but never into
-                # sub-$1 orders (Polymarket's floor). Shrink the number of
-                # concurrent positions so each trade still clears the minimum —
-                # e.g. $3.82 funds 3 trades of ~$1.27, not 4 dead $0.95 orders.
-                affordable_slots = max(1, int(equity // MIN_ORDER_USD))
-                slots = min(slots, affordable_slots)
-                notional = equity / slots
+            affordable_slots = max(1, int(equity // MIN_ORDER_USD))
+            slots = min(slots, affordable_slots)
             slots_left = max(1, slots - len(self.positions))
-            budget = self.ledger.cash / slots_left
+            budget = cash / slots_left
             notional = min(notional, budget)
             if budget < MIN_ORDER_USD:
                 return  # not enough free cash to place even a minimum order
@@ -264,15 +408,17 @@ class Bot:
             kelly_fraction=self.strategy.sizing.kelly_fraction,
             notional=notional,
             small_stake_mode=self.cfg.small_stake_mode,
+            min_shares=market.min_size,
         )
         if sized is None:
-            return  # below $1 minimum and configured to skip
+            return  # below the market minimum and configured to skip
 
         # Hard affordability guard: collateral + the fees/slippage the fill will
-        # pay must fit inside current cash, so the account never goes negative.
-        if not self.cfg.is_live:
+        # pay must fit inside current free cash, so the account never goes
+        # negative. Applies to both modes whenever we have a cash figure.
+        if cash is not None:
             est_cost = sized.usd + self._entry_cost_estimate(market) * sized.shares
-            if est_cost > self.ledger.cash:
+            if est_cost > cash:
                 return
 
         token_id = market.token_up if entry.token_key == "up" else market.token_dn

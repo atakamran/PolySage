@@ -83,6 +83,10 @@ cfg = Config.load()
 assert cfg.paper_bankroll == 100.0 and not cfg.is_live and cfg.realistic_fills
 try:
     os.environ["MODE"] = "live"
+    # Clear any real creds a local .env may have loaded, so this tests the guard
+    # itself rather than the developer's live configuration.
+    os.environ.pop("POLY_PRIVATE_KEY", None)
+    os.environ.pop("POLY_FUNDER", None)
     Config.load()
     raise AssertionError("live without keys should have raised")
 except ValueError as e:

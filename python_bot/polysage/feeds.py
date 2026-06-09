@@ -140,6 +140,11 @@ class Market:
     yes_bid: float = 0.5       # UP bid  (proceeds to SELL UP)
     no_bid: float = 0.5        # DOWN bid (proceeds to SELL DOWN)
     liquidity: float = 0.0
+    # Polymarket order constraints for THIS market (from Gamma). The 5-min
+    # up/down markets use min_size=5 shares, tick=0.01, neg_risk=False.
+    min_size: float = 5.0
+    tick_size: float = 0.01
+    neg_risk: bool = False
     # Real CLOB depth, best-first (price, size). None => use modeled fallback.
     up_asks: Optional[List[Tuple[float, float]]] = None
     up_bids: Optional[List[Tuple[float, float]]] = None
@@ -212,6 +217,9 @@ def discover_markets(assets: List[str], spot: Dict[str, float],
                 yes_bid=yes,
                 no_bid=round(1.0 - yes, 4),
                 liquidity=float(m.get("liquidityClob") or m.get("liquidity") or 0),
+                min_size=float(m.get("orderMinSize") or 5),
+                tick_size=float(m.get("orderPriceMinTickSize") or 0.01),
+                neg_risk=bool(m.get("negRisk") or False),
             )
             print(f"[discover] live window {slug}  PTB={spot[asset]:.4f}  "
                   f"yes={yes:.3f}  tleft={t_end - now:.0f}s")
