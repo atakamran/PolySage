@@ -3,17 +3,22 @@
 Two layers (get both right or live silently fails on a funded account):
 
   LAYER A — funding wallet + signature type. The EOA private key always SIGNS,
-  but `funder` (the maker) must be the address that HOLDS the USDC.e collateral:
+  but `funder` (the maker) must be the address that HOLDS the USDC.e collateral.
+  Polymarket / py-order-utils define EXACTLY three signature types — there is no
+  type 3:
 
       Login type                     signature_type   funder =
-      MetaMask / raw EOA             0                the EOA address itself
-      Older browser proxy / contract 1                the contract-wallet addr
-      Gnosis Safe                    2                the Safe proxy address
-      Gmail / email (Magic deposit)  3 (POLY_1271)    the PROXY / deposit addr
+      MetaMask / raw EOA             0 (EOA)          the EOA address itself
+      Gmail / email (Magic deposit)  1 (POLY_PROXY)   the PROXY / deposit addr
+      MetaMask / browser (Web3)      2 (POLY_GNOSIS)  the Safe proxy address
 
-  THE #1 LIVE BUG is signer != funder. For Gmail/Magic (3), proxy (1) and Safe
-  (2) the collateral sits in the proxy/deposit wallet, so `funder` must be that
-  address while the EOA key signs.
+  THE #1 LIVE BUG is the wrong signature type. For a Gmail/Magic account the EOA
+  signs (and must match the derived API key) while the proxy/deposit wallet holds
+  the collateral — so signature_type=1 (POLY_PROXY) with funder=proxy is correct.
+  Using a non-existent type (the old "3 / POLY_1271") makes the exchange treat
+  the order as ERC-1271 and expect the funder *contract* to be the signer, which
+  mismatches the EOA-owned API key; the CLOB then rejects with "the order signer
+  address has to be the address of the API KEY".
 
   LAYER B — L2 API credentials, derived once from the EOA key. They authenticate
   the REST channel; orders are additionally EIP-712 signed by the EOA key.
@@ -41,56 +46,10 @@ _DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 _CREDS_PATH = os.path.join(_DATA_DIR, "l2_creds.json")
 
 _SIG_TYPE_NAMES = {
-    0: "MetaMask / raw EOA",
-    1: "POLY_PROXY (Polymarket proxy wallet)",
-    2: "POLY_GNOSIS_SAFE (older email/Magic 'deposit wallet')",
-    3: "POLY_1271 (email/Gmail/Magic deposit wallet — usually this)",
+    0: "EOA (MetaMask / raw private-key wallet)",
+    1: "POLY_PROXY (email/Gmail/Magic deposit wallet — usually this)",
+    2: "POLY_GNOSIS_SAFE (MetaMask / browser Web3 login)",
 }
-
-
-def _enable_poly_1271_order_signing() -> None:
-    """Allow signatureType=3 (POLY_1271) orders to be BUILT and SIGNED.
-
-    py-order-utils 0.3.2 (the latest) hard-rejects signatureType 3 in
-    OrderBuilder._validate_inputs — its allow-list is only [EOA(0), POLY_PROXY(1),
-    POLY_GNOSIS_SAFE(2)] — so create_order() raises ValidationException("Invalid
-    order inputs") for email/Gmail/Magic (1271) wallets, even though the CLOB
-    REST API and balance reads accept type 3 fine.
-
-    The signing math is IDENTICAL for every type: an ECDSA signature over the
-    EIP-712 order hash, produced by the EOA key. `signatureType` is only a field
-    in the order struct telling Polymarket HOW to verify it (type 3 -> verify via
-    ERC-1271 against the funder/maker contract). So we simply widen the allow-list
-    to include 3. This is a targeted validator patch, not a change to the signature
-    itself. Applied once, idempotently.
-    """
-    from py_order_utils.builders import order_builder as _ob
-    if getattr(_ob.OrderBuilder, "_poly1271_patched", False):
-        return
-    from py_order_utils.model.sides import BUY as _BUY, SELL as _SELL
-
-    def _validate_inputs(self, data) -> bool:  # noqa: ANN001
-        return not (
-            data.maker is None
-            or data.tokenId is None
-            or data.makerAmount is None
-            or data.takerAmount is None
-            or data.side is None
-            or data.side not in [_BUY, _SELL]
-            or not data.feeRateBps.isnumeric()
-            or int(data.feeRateBps) < 0
-            or not data.nonce.isnumeric()
-            or int(data.nonce) < 0
-            or not data.expiration.isnumeric()
-            or int(data.expiration) < 0
-            or data.signatureType is None
-            or data.signatureType not in [0, 1, 2, 3]  # 3 = POLY_1271 added
-        )
-
-    _ob.OrderBuilder._validate_inputs = _validate_inputs
-    _ob.OrderBuilder._poly1271_patched = True
-    print("[auth] enabled POLY_1271 (type 3) order signing "
-          "(py-order-utils validator widened to allow signatureType 3).")
 
 
 def eoa_address(private_key: str) -> str:
@@ -166,14 +125,11 @@ def build_live_client(cfg: Config, *, refresh: bool = False, verbose: bool = Tru
               f"({_SIG_TYPE_NAMES.get(cfg.signature_type, '?')})")
         print(f"[auth] funder (collateral holder) = {cfg.funder}")
 
-    # Email/Gmail (POLY_1271) accounts need the order-signing validator widened.
-    if cfg.signature_type == 3:
-        _enable_poly_1271_order_signing()
-
-    if cfg.signature_type in (1, 2, 3) and verbose:
-        print("[auth] NOTE: if orders are rejected with a signature/'does not "
-              "match' error, try a different proxy type (3 for email/Gmail/Magic, "
-              "1 or 2 for older proxy/Safe wallets). Verify a $1 order fills first.")
+    if cfg.signature_type in (1, 2) and verbose:
+        print("[auth] NOTE: the EOA signs and must match the derived API key; the "
+              "funder/proxy holds the USDC. If orders are rejected with a signer / "
+              "'does not match' error, switch the proxy type (1 for email/Gmail/"
+              "Magic, 2 for MetaMask/browser Web3). Verify a $1 order fills first.")
 
     client = ClobClient(
         host=CLOB_HOST,

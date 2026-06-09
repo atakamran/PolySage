@@ -59,6 +59,12 @@ def _get_int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _eoa_of(private_key: str) -> str:
+    """EOA address a private key signs as (for validating funder vs signer)."""
+    from eth_account import Account
+    return Account.from_key(private_key).address
+
+
 @dataclass
 class Config:
     mode: str = "paper"
@@ -68,7 +74,7 @@ class Config:
     # Live auth (unused / empty in paper mode).
     private_key: str = ""
     funder: str = ""
-    signature_type: int = 3
+    signature_type: int = 1
     chain_id: int = 137
 
     # Risk / sizing.
@@ -122,7 +128,7 @@ class Config:
             assets=assets,
             private_key=_get("POLY_PRIVATE_KEY"),
             funder=_get("POLY_FUNDER"),
-            signature_type=_get_int("POLY_SIGNATURE_TYPE", 3),
+            signature_type=_get_int("POLY_SIGNATURE_TYPE", 0),
             chain_id=_get_int("CHAIN_ID", 137),
             paper_bankroll=_get_float("PAPER_BANKROLL", 100.0),
             notional_per_trade=_get_float("NOTIONAL_PER_TRADE", 5.0),
@@ -139,6 +145,12 @@ class Config:
             hard_floor=_get_float("HARD_FLOOR", 0.0),
             realistic_fills=_get("REALISTIC_FILLS", "true").lower() not in ("0", "false", "no"),
         )
+        # Auto-funder: for a plain EOA wallet (signature_type 0) the wallet that
+        # signs is also the wallet that holds the USDC, so POLY_FUNDER is just the
+        # EOA address. Derive it automatically when left blank so the user never
+        # has to paste it for an EOA setup.
+        if cfg.is_live and cfg.private_key and not cfg.funder and cfg.signature_type == 0:
+            cfg.funder = _eoa_of(cfg.private_key)
         cfg.validate()
         return cfg
 
@@ -164,11 +176,26 @@ class Config:
             if not self.private_key:
                 raise ValueError("LIVE mode requires POLY_PRIVATE_KEY")
             if not self.funder:
-                raise ValueError("LIVE mode requires POLY_FUNDER (collateral address)")
-            if self.signature_type not in (0, 1, 2, 3):
                 raise ValueError(
-                    f"POLY_SIGNATURE_TYPE={self.signature_type} is invalid. Use 0 "
-                    "(EOA/MetaMask), 1 (POLY_PROXY), 2 (POLY_GNOSIS_SAFE) or 3 "
-                    "(POLY_1271 — email/Gmail/Magic deposit wallets). For an "
-                    "email/Gmail login the correct value is almost always 3."
+                    "LIVE mode needs a collateral wallet. For a plain EOA wallet "
+                    "(POLY_SIGNATURE_TYPE=0) leave POLY_FUNDER blank and it is set "
+                    "automatically to your wallet address. For a Polymarket proxy "
+                    "(type 1 email/Magic, type 2 browser) set POLY_FUNDER to the "
+                    "proxy/deposit address the collateral actually sits in."
+                )
+            if self.signature_type not in (0, 1, 2):
+                raise ValueError(
+                    f"POLY_SIGNATURE_TYPE={self.signature_type} is invalid. "
+                    "Polymarket defines only three types: 0 (EOA / raw private-key "
+                    "wallet), 1 (POLY_PROXY — email/Gmail/Magic deposit wallets), "
+                    "2 (POLY_GNOSIS_SAFE — MetaMask/browser Web3 login). There is "
+                    "no type 3. For an email/Gmail login the correct value is 1."
+                )
+            if self.signature_type == 0 and self.funder.lower() != _eoa_of(self.private_key).lower():
+                raise ValueError(
+                    "POLY_SIGNATURE_TYPE=0 means the signing EOA itself holds the "
+                    "collateral, so POLY_FUNDER must equal the EOA address derived "
+                    f"from POLY_PRIVATE_KEY ({_eoa_of(self.private_key)}). Your "
+                    f"POLY_FUNDER is {self.funder}; if that proxy holds your USDC, "
+                    "use signature_type 1 (email/Magic) or 2 (browser) instead."
                 )
