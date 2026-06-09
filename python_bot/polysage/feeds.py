@@ -100,12 +100,16 @@ class SpotFeed:
         fsyms = ",".join(a.upper() for a in self.assets)
         url = "https://min-api.cryptocompare.com/data/pricemulti"
         params = {"fsyms": fsyms, "tsyms": "USD"}
+        # CryptoCompare authenticates via the "Authorization: Apikey <key>" header
+        # (the canonical method). Without a key, keyless requests now 401 in some
+        # regions, so a valid key is effectively required.
+        headers = {}
         if self._cc_key:
-            params["api_key"] = self._cc_key
+            headers["authorization"] = f"Apikey {self._cc_key}"
         announced = False
         while True:
             try:
-                r = requests.get(url, params=params, timeout=8)
+                r = requests.get(url, params=params, headers=headers, timeout=8)
                 r.raise_for_status()
                 data = r.json()
                 for a in self.assets:

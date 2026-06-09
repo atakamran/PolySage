@@ -8,6 +8,12 @@ Usage:
     python run.py trade     # run the active strategy (paper or live per MODE)
     python run.py reset     # reset the saved paper account to the bankroll
 
+  Live connection (need POLY_PRIVATE_KEY + POLY_FUNDER in .env):
+    python run.py auth      # derive + cache L2 API creds from your key, verify
+    python run.py auth --refresh   # force re-derive / rotate the cached L2 creds
+    python run.py approve   # set the USDC allowance so live orders can fill
+    python run.py balance   # READ-ONLY: print your live on-chain USDC balance
+
 Overrides (work on any command, no need to edit .env):
     --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion
     --bankroll 100      --notional 5      --assets btc,eth,sol,xrp
@@ -99,11 +105,7 @@ def cmd_balance(cfg: Config) -> None:
     queries the balance, so it's safe to run for verifying live credentials
     without flipping MODE=live.
     """
-    if not cfg.private_key or not cfg.funder:
-        print("[balance] need both POLY_PRIVATE_KEY and POLY_FUNDER set in .env")
-        if not cfg.funder:
-            print("  POLY_FUNDER is empty — it's your public 0x deposit/proxy "
-                  "address from the Polymarket Deposit screen (not a secret).")
+    if not _require_live_creds(cfg, "balance"):
         return
     from polysage.auth import build_live_client
     from polysage.executor import Executor
@@ -119,6 +121,62 @@ def cmd_balance(cfg: Config) -> None:
               "Check POLY_FUNDER and POLY_SIGNATURE_TYPE match your login.")
     else:
         print(f"[balance] USDC collateral: ${bal:.2f}   (funder {cfg.funder})")
+
+
+def _require_live_creds(cfg: Config, what: str) -> bool:
+    """Shared guard: both POLY_PRIVATE_KEY and POLY_FUNDER must be set."""
+    if not cfg.private_key or not cfg.funder:
+        print(f"[{what}] need both POLY_PRIVATE_KEY and POLY_FUNDER set in .env")
+        if not cfg.funder:
+            print("  POLY_FUNDER is empty — it's your public 0x deposit/proxy "
+                  "address from the Polymarket Deposit screen (not a secret).")
+        return False
+    return True
+
+
+def cmd_auth(cfg: Config, argv) -> None:
+    """Authenticate with a single private key and derive/cache L2 API creds.
+
+    Mirrors the Polymarket CLI's single-key flow: the EOA key signs (L1), and
+    L2 API creds are derived from it. We cache them to data/l2_creds.json so the
+    next run reuses them; pass --refresh to force a re-derive (rotation). This
+    places NO orders — it's the safe way to confirm your key connects.
+    """
+    if not _require_live_creds(cfg, "auth"):
+        return
+    from polysage.auth import build_live_client, eoa_address
+
+    refresh = "--refresh" in argv
+    print(f"[auth] signing address (EOA) = {eoa_address(cfg.private_key)}")
+    try:
+        build_live_client(cfg, refresh=refresh)
+    except Exception as exc:
+        print(f"[auth] FAILED to authenticate: {exc}")
+        print("  Check POLY_PRIVATE_KEY is correct and POLY_SIGNATURE_TYPE "
+              "matches how you log in to Polymarket (3 for email/Gmail).")
+        return
+    print("[auth] OK — connected to Polymarket CLOB. Creds cached in "
+          "data/l2_creds.json. Next: 'python run.py approve' then 'balance'.")
+
+
+def cmd_approve(cfg: Config) -> None:
+    """Set the USDC collateral allowance so live orders can actually fill.
+
+    The exchange cannot pull your USDC until you grant an allowance (the CLI's
+    `approve set`). Run this once per wallet before trading live. Places no
+    trades. For a raw EOA (signature type 0) this needs a little POL for gas.
+    """
+    if not _require_live_creds(cfg, "approve"):
+        return
+    from polysage.auth import build_live_client, ensure_allowances
+
+    try:
+        client = build_live_client(cfg)
+    except Exception as exc:
+        print(f"[approve] could not authenticate: {exc}")
+        return
+    ok = ensure_allowances(client, cfg)
+    print("[approve] done." if ok else "[approve] allowance NOT set — see error above.")
 
 
 def cmd_reset(cfg: Config) -> None:
@@ -172,6 +230,10 @@ def main() -> int:
             cmd_watch(cfg)
         elif command == "balance":
             cmd_balance(cfg)
+        elif command == "auth":
+            cmd_auth(cfg, args)
+        elif command == "approve":
+            cmd_approve(cfg)
         elif command in ("trade", "run"):
             cmd_trade(cfg)
         else:

@@ -76,8 +76,11 @@ class Bot:
 
         client = None
         if cfg.is_live:
-            from .auth import build_live_client
+            from .auth import build_live_client, ensure_allowances
             client = build_live_client(cfg)
+            # Make sure the exchange can pull USDC; a missing allowance silently
+            # rejects every live order. Idempotent — safe to run each start.
+            ensure_allowances(client, cfg)
         self.cost_model = CostModel.from_env()
         self.executor = Executor(cfg.mode, client, cost_model=self.cost_model,
                                  realistic=cfg.realistic_fills)
@@ -393,14 +396,15 @@ class Bot:
             else:
                 notional = min(self.cfg.notional_per_trade, self.cfg.max_notional)
 
+            min_trade = max(MIN_ORDER_USD, self.cfg.min_trade_usd)
             slots = max(1, self.risk.max_concurrent_positions)
-            affordable_slots = max(1, int(equity // MIN_ORDER_USD))
+            affordable_slots = max(1, int(equity // min_trade))
             slots = min(slots, affordable_slots)
             slots_left = max(1, slots - len(self.positions))
             budget = cash / slots_left
             notional = min(notional, budget)
-            if budget < MIN_ORDER_USD:
-                return  # not enough free cash to place even a minimum order
+            if budget < min_trade:
+                return  # not enough free cash to place a full minimum trade
 
         sized = size_order(
             edge=edge,
@@ -409,6 +413,7 @@ class Bot:
             notional=notional,
             small_stake_mode=self.cfg.small_stake_mode,
             min_shares=market.min_size,
+            min_usd=self.cfg.min_trade_usd,
         )
         if sized is None:
             return  # below the market minimum and configured to skip

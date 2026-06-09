@@ -3,6 +3,10 @@
 Polymarket requires every order to be >= $1.00 and truncates collateral to 2dp
 and shares to 4dp. We target ~$1.03 so the truncation can't shave a sized order
 back under the minimum.
+
+On top of Polymarket's hard floor, `size_order(min_usd=...)` enforces YOUR own
+minimum trade size in dollars (config `MIN_TRADE_USD`, default $5): every opened
+trade spends at least that much collateral.
 """
 from __future__ import annotations
 
@@ -19,6 +23,12 @@ def trunc(value: float, decimals: int) -> float:
     """Truncate (never round up) — Polymarket rejects over-precise amounts."""
     factor = 10 ** decimals
     return math.floor(value * factor) / factor
+
+
+def ceil_to(value: float, decimals: int) -> float:
+    """Round UP to `decimals` places — used to guarantee a minimum is cleared."""
+    factor = 10 ** decimals
+    return math.ceil(value * factor) / factor
 
 
 def tiered_notional(equity: float, pct: float, cap: float) -> float:
@@ -54,7 +64,7 @@ def quarter_kelly_usd(*, edge: float, price: float, kelly_fraction: float,
 
 def size_order(*, edge: float, price: float, kelly_fraction: float,
                notional: float, small_stake_mode: str,
-               min_shares: float = 0.0) -> Optional[Sized]:
+               min_shares: float = 0.0, min_usd: float = 0.0) -> Optional[Sized]:
     """Turn an edge + price into a concrete (usd, shares) order, or None to skip.
 
     `notional` anchors the Kelly bankroll: bankroll = notional / 0.02 so the 2%
@@ -62,40 +72,46 @@ def size_order(*, edge: float, price: float, kelly_fraction: float,
 
     `min_shares` is the market's minimum order SIZE in shares (Polymarket's
     `orderMinSize`, e.g. 5 on the 5-min up/down markets). Polymarket rejects any
-    order below it ("Invalid order inputs"), so we bump the order up to it — which
-    means the real minimum trade on those markets is ~min_shares*price dollars
-    (e.g. 5 * $0.50 = $2.50), NOT $1. In "skip" mode we instead return None.
+    order below it ("Invalid order inputs"), so we bump the order up to it.
+
+    `min_usd` is YOUR minimum trade size in dollars (config `MIN_TRADE_USD`, e.g.
+    $5): every opened trade spends at least this much collateral. It dominates
+    both the $1 Polymarket floor and the share-count minimum (5 shares is only
+    ~$2.50 at 50c), so we buy enough shares to clear `min_usd`.
 
     Returns None when the order can't meet the minimums and mode == "skip".
     """
+    # Effective dollar floor: the larger of Polymarket's $1 and your MIN_TRADE_USD.
+    floor_usd = max(MIN_ORDER_USD, min_usd)
+    target_usd = max(MIN_ORDER_TARGET, min_usd)
+
     bankroll = notional / 0.02
     usd = quarter_kelly_usd(edge=edge, price=price,
                             kelly_fraction=kelly_fraction, bankroll=bankroll)
 
-    if usd < MIN_ORDER_USD:
+    if usd < floor_usd:
         if small_stake_mode == "skip":
             return None
-        usd = MIN_ORDER_TARGET  # "floor" — accept the overbet up to ~$1.03
+        usd = target_usd  # "floor" — bump up to the minimum trade size
 
     # BUY: collateral = trunc(usd, 2); shares = trunc(collateral / price, 4).
     usd = trunc(usd, 2)
     shares = trunc(usd / price, 4)
 
     # Enforce the market's minimum SHARE size (orderMinSize). Bump up to it in
-    # floor mode; skip the trade otherwise. This is what was rejecting live $1
-    # orders: ~2 shares < the 5-share market minimum.
+    # floor mode; skip the trade otherwise.
     if min_shares and shares < min_shares:
         if small_stake_mode == "skip":
             return None
         shares = min_shares
         usd = trunc(shares * price, 2)
 
-    # Final guard: make sure rounding didn't drop us under the $1 minimum.
-    if shares * price < MIN_ORDER_USD:
+    # Final guard: make sure truncation didn't drop us under the dollar floor.
+    # Round shares UP so the notional is guaranteed to clear `floor_usd`.
+    if shares * price < floor_usd:
         if small_stake_mode == "skip":
             return None
-        floor_shares = max(min_shares, trunc(MIN_ORDER_TARGET / price, 4))
-        shares = floor_shares
+        shares = max(min_shares, ceil_to(target_usd / price, 4))
         usd = trunc(shares * price, 2)
 
     return Sized(usd=trunc(shares * price, 2), shares=shares, price=price)

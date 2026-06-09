@@ -1,9 +1,9 @@
 {
   "starting_cash": 15.0,
-  "realized_pnl": 126.4056,
+  "realized_pnl": 125.5598,
   "wins": 100,
-  "losses": 101,
-  "total_fees": 24.9448,
-  "total_slippage": 11.533,
-  "updated": "2026-06-09T04:09:11Z"
+  "losses": 103,
+  "total_fees": 25.5368,
+  "total_slippage": 11.7022,
+  "updated": "2026-06-09T17:58:10Z"
 }

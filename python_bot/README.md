@@ -254,7 +254,17 @@ Leave it running for hours/days and confirm it behaves before going live.
 Only after paper looks right, and only after reading
 [§7](#7-how-the-bot-controls-your-assets-on-polymarket-live) and
 [§11](#11-honest-caveats--read-before-risking-money). Set `MODE=live` and your
-credentials, then the same `python run.py trade`.
+credentials, then run the **pre-flight commands** to confirm you are connected
+before trading:
+
+```powershell
+python run.py auth      # derive + cache L2 API creds from your single key
+python run.py approve   # set the USDC allowance so orders can fill
+python run.py balance   # confirm your live USDC collateral is visible
+python run.py trade     # then trade for real
+```
+
+Full walkthrough in [§8](#8-switching-to-live-mode--step-by-step).
 
 CLI flags override `.env` on any command:
 
@@ -302,7 +312,12 @@ Polymarket separates **who signs** from **who holds the money**:
    `ClobClient` with your key, chain id (137 = Polygon), signature type and
    funder, then derives **L2 API credentials** from your key. Two layers must
    both be right: the L1 EIP-712 order signature (your EOA key) **and** the L2
-   REST credentials. No money moves here.
+   REST credentials. This is the same single-key flow the official Polymarket
+   CLI uses (`create_or_derive_api_key`): the SDK first tries to **create** the
+   API key and falls back to **deriving** the existing one. The bot then **caches
+   those creds** to `data/l2_creds.json` (keyed by your signing address) so later
+   runs skip the round-trip; `python run.py auth --refresh` forces a re-derive
+   (rotation). No money moves in any of this.
 
 2. **Discover a market ([`feeds.py`](polysage/feeds.py)).** The bot finds an open
    `<asset>-updown-5m-<end_ts>` window via Polymarket's Gamma API, reads its two
@@ -384,7 +399,37 @@ floored to ~$1.03 overbets if `SMALL_STAKE_MODE=floor`).
 | Older browser proxy / contract wallet | `1` | the proxy contract address |
 | Gnosis Safe | `2` | the Safe proxy address |
 
-### 3. Flip the switch and start small
+### 3. Pre-flight: authenticate, approve, check balance (no trades)
+
+Before flipping `MODE=live`, run the three read-only/setup commands. These do the
+**exact same single-private-key handshake the official Polymarket CLI does**
+(your one EOA key signs L1; L2 API creds are *derived* from it), so if these pass
+you are genuinely connected. None of them place an order.
+
+```powershell
+# A) Authenticate: derive L2 API creds from your key and cache them.
+python run.py auth
+#    -> prints your signing (EOA) address and "OK — connected to Polymarket CLOB".
+#       Creds are cached to data/l2_creds.json (git-ignored), keyed by your
+#       address, so every later run reuses them instead of re-deriving.
+#    Rotate / re-derive them at any time with:
+python run.py auth --refresh
+
+# B) Approve: grant the USDC allowance so the exchange can fill your orders.
+python run.py approve
+#    -> equivalent to the CLI's `approve set`. WITHOUT this, every live order is
+#       rejected for "not enough allowance". Run once per wallet. (A raw-EOA /
+#       type-0 wallet needs a little POL/MATIC for the on-chain approval; Magic/
+#       proxy wallets go through the gasless relayer.)
+
+# C) Balance: confirm your live USDC collateral is visible.
+python run.py balance
+#    -> "USDC collateral: $NN.NN (funder 0x...)". If this is $0 or errors,
+#       your POLY_FUNDER / POLY_SIGNATURE_TYPE don't match your login — fix
+#       that before trading (see the table above).
+```
+
+### 4. Flip the switch and start small
 
 In `.env`: set `MODE=live`, fill the three values, set a small
 `NOTIONAL_PER_TRADE` (e.g. `1`–`5`) and a tight `DAILY_LOSS_LIMIT`. Then:
@@ -392,6 +437,9 @@ In `.env`: set `MODE=live`, fill the three values, set a small
 ```powershell
 python run.py trade
 ```
+
+On a live start the bot reuses the cached L2 creds, re-checks the allowance
+automatically, prints your starting USDC balance, and then trades.
 
 **Verify a single $1 order actually fills** before trusting larger trades —
 especially on type-3 (Gmail/Magic) wallets, which need ERC-1271/ERC-7739-wrapped
@@ -416,6 +464,8 @@ Copy `.env.example` to `.env` and edit. All of these also have sensible defaults
 | `SPOT_SOURCE` | `auto` | `auto` \| `binance` \| `cryptocompare` |
 | `CRYPTOCOMPARE_API_KEY` | — | optional, raises the CryptoCompare rate limit |
 | `NOTIONAL_PER_TRADE` | `5` | target USD per trade / Kelly bankroll anchor |
+| `MAX_NOTIONAL` | `5` | hard cap on any single trade's USD |
+| **`MIN_TRADE_USD`** | `5` | **minimum USD per trade** — every opened trade spends at least this (overrides Kelly/ladder/5-share-min); must be ≤ `MAX_NOTIONAL` |
 | `DAILY_LOSS_LIMIT` | `-5` | halt new entries once daily PnL hits this |
 | `MAX_CONCURRENT_POSITIONS` | `4` | cap on simultaneous open positions |
 | `SMALL_STAKE_MODE` | `floor` | `floor` = bump tiny stakes to ~$1.03; `skip` = don't trade them |
@@ -435,13 +485,13 @@ Copy `.env.example` to `.env` and edit. All of these also have sensible defaults
 
 ```
 python_bot/
-├─ run.py                 # entrypoint: sim | watch | trade | reset
+├─ run.py                 # entrypoint: sim | watch | trade | reset | auth | approve | balance
 ├─ selftest.py            # offline end-to-end logic test (no network)
 ├─ requirements.txt
 ├─ .env.example           # copy to .env and fill in
 └─ polysage/
    ├─ config.py           # env loading + validation
-   ├─ auth.py             # LIVE: build & authenticate the CLOB client
+   ├─ auth.py             # LIVE: build/auth CLOB client, cache+refresh L2 creds, set allowance
    ├─ feeds.py            # spot feed (+vol), Gamma discovery, CLOB book (bid+ask)
    ├─ vol.py              # ⭐ live per-asset EWMA volatility estimator
    ├─ signals.py          # Gaussian fair-value core (σ-aware, net-edge)

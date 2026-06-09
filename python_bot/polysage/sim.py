@@ -205,7 +205,8 @@ class Simulator:
                            kelly_fraction=self.strategy.sizing.kelly_fraction,
                            notional=notional,
                            small_stake_mode=self.cfg.small_stake_mode,
-                           min_shares=_MIN_ORDER_SHARES)
+                           min_shares=_MIN_ORDER_SHARES,
+                           min_usd=self.cfg.min_trade_usd)
         if sized is None:
             return
         # Marketable BUY: cross to the ask (entry.price) and pay slippage.

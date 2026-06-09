@@ -88,6 +88,9 @@ class Config:
     # to the flat NOTIONAL_PER_TRADE.
     risk_per_trade_pct: float = 0.03
     max_notional: float = 5.0  # hard cap on any single trade's notional
+    # Minimum collateral spent per trade, in dollars. Every opened trade is at
+    # least this big (overrides Kelly/ladder/share-min when they'd be smaller).
+    min_trade_usd: float = 5.0
 
     # --- Account-level stops (paper mode; checked on equity every loop) ---
     # Auto-stop + let open trades settle, then exit, once equity reaches this.
@@ -129,6 +132,7 @@ class Config:
             small_stake_mode=_get("SMALL_STAKE_MODE", "floor").lower(),
             risk_per_trade_pct=_get_float("RISK_PER_TRADE_PCT", 0.03),
             max_notional=_get_float("MAX_NOTIONAL", 5.0),
+            min_trade_usd=_get_float("MIN_TRADE_USD", 5.0),
             profit_target=_get_float("PROFIT_TARGET", 0.0),
             trailing_arm_pct=_get_float("TRAILING_ARM_PCT", 0.50),
             trailing_giveback_pct=_get_float("TRAILING_GIVEBACK_PCT", 0.0),
@@ -144,6 +148,12 @@ class Config:
         if self.strategy not in VALID_STRATEGIES:
             raise ValueError(
                 f"STRATEGY must be one of {VALID_STRATEGIES}, got {self.strategy!r}"
+            )
+        if self.min_trade_usd > self.max_notional:
+            raise ValueError(
+                f"MIN_TRADE_USD ({self.min_trade_usd}) cannot exceed MAX_NOTIONAL "
+                f"({self.max_notional}); raise MAX_NOTIONAL so trades can reach the "
+                "minimum, or lower MIN_TRADE_USD."
             )
         unknown = [a for a in self.assets if a not in BINANCE_SYMBOLS]
         if unknown:
