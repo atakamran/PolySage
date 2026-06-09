@@ -1,12 +1,12 @@
-/node_modules
-/.next
-/out
-/build
-.DS_Store
-*.pem
-npm-debug.log*
+# Secrets — never commit your real keys
 .env
-.env*.local
-/data
-next-env.d.ts
-*.tsbuildinfo
+
+# Paper-trading session data (account state, trade logs, equity charts)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
