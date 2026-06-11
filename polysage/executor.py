@@ -70,6 +70,8 @@ class ExitResult:
     realized_usd: float     # proceeds - cash originally spent (net of all costs)
     fee_usd: float
     slippage_usd: float
+    closed: bool = True     # False if a LIVE early-exit sell didn't fill (no book)
+                            # — caller should KEEP the position and hold to settlement.
 
 
 class Executor:
@@ -130,6 +132,12 @@ class Executor:
             elif settlement:
                 fill = settle_fill(shares=pos.shares, won=exit_price >= 0.5,
                                    model=self.cost)
+            elif not bids:
+                # Parity with LIVE: no resting bids to sell into -> can't exit
+                # early, hold to settlement instead of modeling a phantom fill.
+                return ExitResult(exit_price=pos.last_mark, proceeds_usd=0.0,
+                                  realized_usd=0.0, fee_usd=0.0, slippage_usd=0.0,
+                                  closed=False)
             else:
                 fill = sell_fill(quoted_bid=exit_price, shares=pos.shares,
                                  liquidity=liquidity, model=self.cost, bids=bids)
@@ -143,11 +151,29 @@ class Executor:
 
         # LIVE
         realized = (exit_price - pos.entry) * pos.shares
+        if settlement:
+            # Window resolved: winning shares are worth $1, losers $0, and they
+            # REDEEM on-chain — there is no order book left to sell into, so a FAK
+            # sell would always fail with "no orders found to match". Just book the
+            # resolved outcome; Polymarket credits the deposit wallet at resolution.
+            print(f"[LIVE] SETTLE {pos.side} {pos.slug} @ {exit_price:.2f} "
+                  f"-> {realized:+.2f} USD  ({reason}) [resolves on-chain, no sell]")
+            return ExitResult(exit_price=exit_price, proceeds_usd=pos.shares * exit_price,
+                              realized_usd=realized, fee_usd=0.0, slippage_usd=0.0,
+                              closed=True)
+        # Early exit while the market is still live: sell into the book via FAK.
         print(f"[LIVE] EXIT {pos.side} {pos.slug} @ {exit_price:.3f} "
               f"-> {realized:+.2f} USD  ({reason})")
-        self._close_live(pos, exit_price)
+        sold = self._close_live(pos, exit_price)
+        if not sold:
+            # Thin/empty book — couldn't exit early. Keep the position and let it
+            # ride to settlement rather than pretending we closed it.
+            return ExitResult(exit_price=pos.last_mark, proceeds_usd=0.0,
+                              realized_usd=0.0, fee_usd=0.0, slippage_usd=0.0,
+                              closed=False)
         return ExitResult(exit_price=exit_price, proceeds_usd=pos.shares * exit_price,
-                          realized_usd=realized, fee_usd=0.0, slippage_usd=0.0)
+                          realized_usd=realized, fee_usd=0.0, slippage_usd=0.0,
+                          closed=True)
 
     # ------------------------------------------------------------------ #
     # LIVE paths
@@ -265,25 +291,33 @@ class Executor:
             return requested
         return requested
 
-    def _close_live(self, pos: Position, exit_price: float) -> None:
+    def _close_live(self, pos: Position, exit_price: float) -> bool:
+        """Try to flatten via opposing-side FAK. Returns True if it actually sold,
+        False if the book was empty/thin and nothing matched (caller then holds
+        the position to settlement)."""
         from .sizing import trunc
 
-        # Post the opposing-side FAK to flatten, retrying on rejection. Truncate
-        # shares to 4dp; cross the bid a touch more aggressively each attempt.
+        # Truncate shares to 4dp; cross the bid a touch more aggressively each try.
         shares = trunc(pos.shares, 4)
         if self._maker_blocked:
-            return  # maker rejected earlier; manual reconciliation needed.
+            return False  # maker rejected earlier; manual reconciliation needed.
         for attempt in range(1, LIVE_MAX_RETRIES + 1):
             bid = self._live_best_bid(pos.token_id) or exit_price
             limit_price = round(max(bid - 0.01 * attempt, 0.01), 2)
             try:
                 resp = self._place_live(pos.token_id, limit_price, shares, buy=False)
             except Exception as exc:
+                # "no orders found to match" = nobody is bidding right now; this is
+                # NOT an error to retry into — just hold to settlement.
+                if self._is_no_match(exc):
+                    print(f"[LIVE] {pos.slug}: no bids to sell into — holding to "
+                          f"settlement (will resolve on-chain).")
+                    return False
                 print(f"[LIVE] SELL {pos.slug} attempt {attempt}/{LIVE_MAX_RETRIES} "
                       f"REJECTED @ {limit_price}: {exc}")
                 if self._is_maker_rejection(exc):
                     self._announce_maker_blocked()
-                    return  # config issue — reconcile manually, don't loop.
+                    return False  # config issue — reconcile manually, don't loop.
                 time.sleep(LIVE_RETRY_BACKOFF * attempt)
                 continue
             if self._filled_shares(resp, shares) <= 0:
@@ -291,11 +325,15 @@ class Executor:
                 time.sleep(LIVE_RETRY_BACKOFF * attempt)
                 continue
             print(f"[LIVE] SELL {pos.slug}: {resp} (attempt {attempt})")
-            return
-        print(f"[LIVE] SELL {pos.slug} GAVE UP after {LIVE_MAX_RETRIES} attempts; "
-              f"position may still be open — reconcile manually.")
-        # PRODUCTION TODO: if the position is held to resolution instead of sold,
-        # auto-redeem the winning tokens via the gasless relayer after settlement.
+            return True
+        print(f"[LIVE] SELL {pos.slug}: couldn't exit early after "
+              f"{LIVE_MAX_RETRIES} attempts — holding to settlement.")
+        return False
+
+    @staticmethod
+    def _is_no_match(exc) -> bool:
+        """True when a FAK order found no resting orders to match (empty book)."""
+        return "no orders found to match" in str(exc).lower()
 
     def _live_best_bid(self, token_id: str) -> Optional[float]:
         try:

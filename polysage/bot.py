@@ -518,6 +518,10 @@ class Bot:
         res = self.executor.close(pos, exit_price, reason,
                                   liquidity=market.liquidity, settlement=settlement,
                                   bids=bids)
+        if not res.closed:
+            # LIVE early-exit didn't fill (no bids). Keep the position so it rides
+            # to settlement / a later exit instead of being silently dropped.
+            return
         self.risk.record_realized(res.realized_usd)
         self.risk.on_close()
         self.positions.pop(slug, None)
