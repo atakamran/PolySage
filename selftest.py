@@ -27,7 +27,8 @@ assert s.oracle_delta > 0 and s.p_up > 0.5
 assert s.net_edge_up == s.gaussian_edge_up - 0.01  # cost flows through
 
 for name in ("four_minute_rule", "oracle_lag", "oracle_lag_pro",
-             "oracle_fusion", "oracle_quant", "dip_snipe"):
+             "oracle_fusion", "oracle_quant", "dip_snipe",
+             "penny_dip", "spike_x20"):
     strat = get_strategy(name)
     entry = strat.entry(s)
     print(f"   {name:18} -> {entry.side if entry else 'no-entry'}")
@@ -76,6 +77,34 @@ dsized = size_order(edge=snipe_sig.net_edge_up, price=dentry.price,
 print(f"    snipe sized: {dsized.shares} sh @ {dsized.price:.3f} = ${dsized.usd:.2f} "
       f"(~20x if it settles UP)")
 assert 1.0 <= dsized.usd <= 1.10, f"snipe stake should be ~$1, got ${dsized.usd}"
+
+# 4c) penny_dip + spike_x20: a HUGE late up-spike (big delta, tiny time_left =>
+# near-certain model conviction) with the UP side priced at a penny -> both must
+# snipe UP for a flat ~$1. The earlier mid-priced 0.50 signal must NOT trigger
+# either, and dip_snipe's milder cheap-but-not-penny scenario must not trip the
+# stricter penny_dip price/Delta gates.
+spike_sig = compute_signal(
+    asset="btc", spot_now=100_450.0, ptb=100_000.0,
+    yes_price=0.02, no_price=0.98, time_left=15.0, liquidity=300.0, cost=0.004,
+)
+for sname, mult in (("penny_dip", "~50-100x"), ("spike_x20", "~20x")):
+    strat = get_strategy(sname)
+    e = strat.entry(spike_sig)
+    print(f"4c) {sname:10} on huge+near-certain penny spike -> "
+          f"{e.side if e else 'no-entry'}  "
+          f"(delta={spike_sig.oracle_delta*100:+.2f}% P_up={spike_sig.p_up:.3f} "
+          f"yes={spike_sig.yes_price:.2f})  [{mult}]")
+    assert e and e.side == "UP", f"{sname} should snipe the penny UP longshot"
+    assert strat.entry(s) is None, f"{sname} must NOT fire on a mid-priced 0.50 signal"
+    sz = size_order(edge=spike_sig.net_edge_up, price=e.price,
+                    kelly_fraction=strat.sizing.kelly_fraction,
+                    notional=strat.sizing.fixed_notional, small_stake_mode="floor",
+                    min_shares=5.0, min_usd=strat.sizing.fixed_notional)
+    assert 1.0 <= sz.usd <= 1.10, f"{sname} stake should be ~$1, got ${sz.usd}"
+# penny_dip's 1c gate is stricter than dip_snipe: the milder 0.06 snipe signal
+# (which dip_snipe takes) must be rejected by penny_dip's PRICE_MAX=0.02.
+assert get_strategy("penny_dip").entry(snipe_sig) is None, \
+    "penny_dip must reject a 0.06 entry (not a true 1-cent dip)"
 
 # Cost model: a marketable buy crosses the ask + pays slippage.
 fill = buy_fill(quoted_ask=0.50, shares=10.0, liquidity=500.0, model=CostModel())

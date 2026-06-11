@@ -350,9 +350,113 @@ class DipSnipe(Strategy):
         return None
 
 
+# --------------------------------------------------------------------------- #
+# STRATEGY G — penny_dip  (buy the 1-cent dip on a HUGE confirmed spike)
+# --------------------------------------------------------------------------- #
+class PennyDip(Strategy):
+    """Buy a 1-cent longshot ONLY when the oracle confirms a *huge* spike with
+    *very high* model confidence, stake a flat ~$1, and ride to settlement for
+    ~50–100x.
+
+    This is the most extreme member of the snipe family. Where `dip_snipe`
+    buys anything cheap (<=0.15) on a modest confirmed move, `penny_dip` is
+    deliberately rare and asymmetric:
+
+      * price must be a true penny (<= 0.02), so settlement at $1.00 is ~50–100x;
+      * the CEX move must be *huge* (oracle_delta >= 0.30%), not a flicker;
+      * the model must be near-certain (p >= 0.90) on the side we buy.
+
+    Max loss is the ~$1 stake; max win is the full $1.00/share at resolution.
+    Because all three gates rarely align, this fires seldom — by design.
+    """
+
+    name = "penny_dip"
+    # Pure longshot: no early stop, ride a $1 stake to resolution; the lock
+    # below only fires once the win is all but certain.
+    risk = RiskParams(stop_loss=1.0, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=2, max_positions=8)
+    sizing = SizingParams(kelly_fraction=0.5, edge_estimate=0.5, fixed_notional=1.0)
+
+    P_CONF = 0.90        # near-certain model conviction ("high confidence rate")
+    PRICE_MAX = 0.02     # a true 1-cent dip (0.01≈100x, 0.02≈50x)
+    DELTA_MIN = 0.0030   # a HUGE confirmed CEX spike in our direction (>=0.30%)
+    T_LO, T_HI = 4, 240
+    LIQ_MIN = 20.0       # a $1 order barely needs depth
+
+    def entry(self, s: Signal) -> Optional[Entry]:
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        # UP penny: huge confirmed up-spike, near-certain UP, UP priced at a penny.
+        if (s.oracle_delta >= self.DELTA_MIN and s.p_up >= self.P_CONF
+                and 0.0 < s.yes_price <= self.PRICE_MAX and s.net_edge_up > 0):
+            return Entry("UP", "up", s.yes_price)
+        # DOWN — mirror.
+        if (s.oracle_delta <= -self.DELTA_MIN and s.p_down >= self.P_CONF
+                and 0.0 < s.no_price <= self.PRICE_MAX and s.net_edge_no > 0):
+            return Entry("DOWN", "dn", s.no_price)
+        return None
+
+    def should_exit(self, pnl_pct, peak_pnl_pct, s):
+        # Ride to settlement (auto-settled at t_end) for the full ~100x. Only bail
+        # early to LOCK a win that has essentially happened — a 1c entry now marks
+        # near the top, so bank the huge multiple before a last-second reversal.
+        if pnl_pct >= 40.0:   # ~ +4000%: a ~$0.01 entry now marks ~$0.40+
+            return f"lock_win (+{pnl_pct * 100:.0f}%)"
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# STRATEGY H — spike_x20  ($1 snipe, take x20 profit or settle)
+# --------------------------------------------------------------------------- #
+class SpikeX20(Strategy):
+    """Snipe a cheap side for a flat ~$1 when the oracle confirms a *huge* spike
+    with *high* confidence, then bank x20 the moment it's reached — or ride to
+    settlement if it never spikes that far.
+
+    Directly implements the ask: "snipe for $1 (stake) or x20 profit when the
+    oracle confirms a huge spike with high confidence." The entry price cap of
+    0.05 makes settlement at $1.00 ≈ 20x, and the take-profit lock banks +1900%
+    (=20x on stake) as soon as the position marks there, rather than risking a
+    final-second reversal.
+    """
+
+    name = "spike_x20"
+    risk = RiskParams(stop_loss=1.0, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=3, max_positions=6)
+    sizing = SizingParams(kelly_fraction=0.5, edge_estimate=0.5, fixed_notional=1.0)
+
+    P_CONF = 0.85        # high model conviction on our side
+    PRICE_MAX = 0.05     # cheap enough that settlement ≈ 20x (0.05 -> $1.00)
+    DELTA_MIN = 0.0025   # a HUGE confirmed CEX spike in our direction (>=0.25%)
+    T_LO, T_HI = 5, 250
+    LIQ_MIN = 20.0
+    X20_LOCK = 19.0      # +1900% pnl == 20x the stake -> bank it
+
+    def entry(self, s: Signal) -> Optional[Entry]:
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        # UP: huge confirmed up-spike, confident UP, UP still ~5c or cheaper.
+        if (s.oracle_delta >= self.DELTA_MIN and s.p_up >= self.P_CONF
+                and 0.0 < s.yes_price <= self.PRICE_MAX and s.net_edge_up > 0):
+            return Entry("UP", "up", s.yes_price)
+        # DOWN — mirror.
+        if (s.oracle_delta <= -self.DELTA_MIN and s.p_down >= self.P_CONF
+                and 0.0 < s.no_price <= self.PRICE_MAX and s.net_edge_no > 0):
+            return Entry("DOWN", "dn", s.no_price)
+        return None
+
+    def should_exit(self, pnl_pct, peak_pnl_pct, s):
+        # Bank x20 the instant it's marked; otherwise hold to settlement (which
+        # also pays the full ~20x if it resolves our way).
+        if pnl_pct >= self.X20_LOCK:
+            return f"x20_target (+{pnl_pct * 100:.0f}%)"
+        return None
+
+
 _REGISTRY = {
     s.name: s for s in (FourMinuteRule(), OracleLag(), OracleLagPro(),
-                        OracleFusion(), OracleQuant(), DipSnipe())
+                        OracleFusion(), OracleQuant(), DipSnipe(),
+                        PennyDip(), SpikeX20())
 }
 
 

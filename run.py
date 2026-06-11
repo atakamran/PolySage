@@ -16,7 +16,7 @@ Usage:
 
 Overrides (work on any command, no need to edit .env):
     --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion|
-               oracle_quant|dip_snipe
+               oracle_quant|dip_snipe|penny_dip|spike_x20
     --bankroll 100      --notional 5      --assets btc,eth,sol,xrp
 Examples:
     python run.py trade --strategy oracle_fusion --bankroll 250

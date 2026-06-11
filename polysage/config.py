@@ -44,6 +44,8 @@ VALID_STRATEGIES = (
     "oracle_fusion",
     "oracle_quant",
     "dip_snipe",
+    "penny_dip",
+    "spike_x20",
 )
 
 
