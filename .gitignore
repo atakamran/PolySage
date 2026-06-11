@@ -1,5 +1,13 @@
 # Secrets — never commit your real keys
 .env
+# Screenshots / exports that contain a private key, API secret, or seed phrase.
+polymarket gmail/
+*private*key*
+*secret*.png
+# Cached derived L2 API creds (also under data/, listed here for safety).
+data/l2_creds.json
+# Scratch / one-off diagnostic scripts (use tools/live_check.py instead).
+_*.py
 
 # Paper-trading session data (account state, trade logs, equity charts)
 data/

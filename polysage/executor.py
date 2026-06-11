@@ -74,11 +74,23 @@ class ExitResult:
 
 class Executor:
     def __init__(self, mode: str, client=None, cost_model: Optional[CostModel] = None,
-                 realistic: bool = True):
+                 realistic: bool = True, signature_type: int = 0, v2: bool = False):
         self.mode = mode
-        self.client = client  # ClobClient in live mode, else None
+        self.client = client  # ClobClient (v1 or v2) in live mode, else None
         self.cost = cost_model or CostModel()
         self.realistic = realistic
+        # Must match the funder's wallet type (0 EOA / 1 POLY_PROXY / 2 SAFE /
+        # 3 POLY_1271 deposit wallet) so the balance lookup queries the right
+        # collateral holder; omitting it makes the SDK default to type 0.
+        self.signature_type = signature_type
+        # v2 = Polymarket V2 deposit-wallet flow (py_clob_client_v2, signature
+        # type 3 / POLY_1271, pUSD collateral). Changes the SDK call shapes.
+        self.v2 = v2
+        # Set once the exchange rejects our maker/funder as not a valid deposit
+        # wallet. That is a config problem (wrong POLY_FUNDER / signature_type, or
+        # no USDC.e on Polygon) that retrying cannot fix, so we stop attempting
+        # live orders rather than spam the venue with doomed requests.
+        self._maker_blocked = False
 
     # ------------------------------------------------------------------ #
     def open(self, *, slug: str, asset: str, side: str, token_id: str,
@@ -150,8 +162,8 @@ class Executor:
         aggressively, and re-signs. We stop on the first accepted fill, or after
         LIVE_MAX_RETRIES.
         """
-        from py_clob_client.clob_types import OrderArgs, OrderType
-        from py_clob_client.order_builder.constants import BUY
+        if self._maker_blocked:
+            return None  # already explained to the user; don't spam the venue.
 
         last_exc = None
         for attempt in range(1, LIVE_MAX_RETRIES + 1):
@@ -159,15 +171,15 @@ class Executor:
             # it a touch more on each attempt to stay marketable (cap 0.99).
             ask = self._live_best_ask(token_id) or sized.price
             limit_price = round(min(ask + 0.01 * attempt, 0.99), 2)
-            args = OrderArgs(token_id=token_id, price=limit_price,
-                             size=sized.shares, side=BUY)
             try:
-                signed = self.client.create_order(args)
-                resp = self.client.post_order(signed, OrderType.FAK)
+                resp = self._place_live(token_id, limit_price, sized.shares, buy=True)
             except Exception as exc:
                 last_exc = exc
                 print(f"[LIVE] BUY {slug} attempt {attempt}/{LIVE_MAX_RETRIES} "
                       f"REJECTED @ {limit_price}: {exc}")
+                if self._is_maker_rejection(exc):
+                    self._announce_maker_blocked()
+                    return None  # config issue — retrying is pointless.
                 time.sleep(LIVE_RETRY_BACKOFF * attempt)
                 continue
 
@@ -190,6 +202,42 @@ class Executor:
         print(f"[LIVE] BUY {slug} GAVE UP after {LIVE_MAX_RETRIES} attempts "
               f"(last error: {last_exc})")
         return None
+
+    def _place_live(self, token_id: str, price: float, size: float, *, buy: bool):
+        """Sign + POST a marketable FAK order, abstracting the v1/v2 SDK split.
+
+        Returns the venue response dict (or raises on rejection, which the caller
+        handles with retries / maker-blocked detection).
+        """
+        if self.v2:
+            from py_clob_client_v2 import (MarketOrderArgs, OrderType, Side,
+                                           PartialCreateOrderOptions)
+            from .sizing import trunc
+            # V2 market orders are specified by AMOUNT, which becomes the maker
+            # amount the venue caps at 2 decimals:
+            #   BUY  -> amount = pUSD to spend (= size*price), maker is pUSD.
+            #   SELL -> amount = shares to sell, maker is shares.
+            # Truncate (never round up) so we never overspend pUSD or oversell
+            # shares we don't hold. `price` is the slippage cap/floor.
+            if buy:
+                amount = trunc(size * price, 2)
+                side = Side.BUY
+            else:
+                amount = trunc(size, 2)
+                side = Side.SELL
+            args = MarketOrderArgs(token_id=token_id, amount=amount, side=side,
+                                   price=price)
+            return self.client.create_and_post_market_order(
+                order_args=args,
+                options=PartialCreateOrderOptions(tick_size="0.01"),
+                order_type=OrderType.FAK)
+        # v1 SDK.
+        from py_clob_client.clob_types import OrderArgs, OrderType
+        from py_clob_client.order_builder.constants import BUY, SELL
+        args = OrderArgs(token_id=token_id, price=price, size=size,
+                         side=BUY if buy else SELL)
+        signed = self.client.create_order(args)
+        return self.client.post_order(signed, OrderType.FAK)
 
     def _live_best_ask(self, token_id: str) -> Optional[float]:
         """Live best ask via the SDK, for re-pricing a FAK retry. None on error."""
@@ -218,24 +266,24 @@ class Executor:
         return requested
 
     def _close_live(self, pos: Position, exit_price: float) -> None:
-        from py_clob_client.clob_types import OrderArgs, OrderType
-        from py_clob_client.order_builder.constants import SELL
         from .sizing import trunc
 
         # Post the opposing-side FAK to flatten, retrying on rejection. Truncate
         # shares to 4dp; cross the bid a touch more aggressively each attempt.
         shares = trunc(pos.shares, 4)
+        if self._maker_blocked:
+            return  # maker rejected earlier; manual reconciliation needed.
         for attempt in range(1, LIVE_MAX_RETRIES + 1):
             bid = self._live_best_bid(pos.token_id) or exit_price
             limit_price = round(max(bid - 0.01 * attempt, 0.01), 2)
-            args = OrderArgs(token_id=pos.token_id, price=limit_price,
-                             size=shares, side=SELL)
             try:
-                signed = self.client.create_order(args)
-                resp = self.client.post_order(signed, OrderType.FAK)
+                resp = self._place_live(pos.token_id, limit_price, shares, buy=False)
             except Exception as exc:
                 print(f"[LIVE] SELL {pos.slug} attempt {attempt}/{LIVE_MAX_RETRIES} "
                       f"REJECTED @ {limit_price}: {exc}")
+                if self._is_maker_rejection(exc):
+                    self._announce_maker_blocked()
+                    return  # config issue — reconcile manually, don't loop.
                 time.sleep(LIVE_RETRY_BACKOFF * attempt)
                 continue
             if self._filled_shares(resp, shares) <= 0:
@@ -255,24 +303,67 @@ class Executor:
         except Exception:
             return None
 
-    def live_collateral_usd(self) -> Optional[float]:
-        """Real on-chain USDC collateral balance, in dollars. None on error.
+    @staticmethod
+    def _is_maker_rejection(exc) -> bool:
+        """True if the venue rejected our maker/funder as not a deposit wallet.
 
-        This is the source of truth for live account-level stops (e.g. the hard
-        floor). The CLOB SDK reports the balance in USDC base units (6 decimals),
-        so we divide by 1e6. Any failure returns None so the caller can decide
-        whether to skip the check (and keep the last known good value) rather
-        than act on a bad read.
+        This is a configuration error (wrong POLY_FUNDER, wrong signature_type,
+        or no USDC.e on Polygon), not a transient one — so the caller should stop
+        retrying and surface it instead of looping.
+        """
+        msg = str(exc).lower()
+        return "maker address not allowed" in msg or "deposit wallet" in msg
+
+    def _announce_maker_blocked(self) -> None:
+        """Explain the maker rejection once, then suppress further live orders."""
+        if self._maker_blocked:
+            return
+        self._maker_blocked = True
+        print(
+            "\n[LIVE] *** ORDERS DISABLED — Polymarket rejected your maker wallet. ***\n"
+            "  'maker address not allowed, please use the deposit wallet flow' means\n"
+            "  the funder/maker you signed with is not a funded Polymarket deposit\n"
+            "  (proxy) wallet on Polygon. Retrying cannot fix this. Check that:\n"
+            "    1. POLY_FUNDER is EXACTLY the deposit address shown on polymarket.com\n"
+            "       (Profile -> Deposit). For an email/Magic login this is the proxy\n"
+            "       wallet, NOT your signer EOA.\n"
+            "    2. POLY_SIGNATURE_TYPE matches it (1 = email/Gmail/Magic, 2 = browser\n"
+            "       MetaMask/Web3).\n"
+            "    3. Your USDC is actually on Polygon as USDC.e in that wallet — run\n"
+            "       `python tools/live_check.py`; if sections [4]/[5] show $0 the\n"
+            "       funds have not bridged yet and NO live order can fill.\n"
+            "  No further live orders will be attempted this run.\n"
+        )
+
+    def live_collateral_usd(self) -> Optional[float]:
+        """Real CLOB collateral balance, in dollars. None on error.
+
+        v1: USDC.e held by the EOA/proxy/safe. v2: pUSD credited to the deposit
+        wallet (signature_type 3). Both report base units (6 decimals). This is
+        the source of truth for live account-level stops; a failed read returns
+        None so the caller can keep the last known good value instead of acting
+        on a bad read.
         """
         if self.client is None:
             return None
         try:
-            from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
-            params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            if self.v2:
+                from py_clob_client_v2 import (AssetType, BalanceAllowanceParams,
+                                               SignatureTypeV2)
+                params = BalanceAllowanceParams(
+                    asset_type=AssetType.COLLATERAL,
+                    signature_type=SignatureTypeV2.POLY_1271)
+            else:
+                from py_clob_client.clob_types import AssetType, BalanceAllowanceParams
+                params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL,
+                                                signature_type=self.signature_type)
             resp = self.client.get_balance_allowance(params)
             raw = resp.get("balance") if isinstance(resp, dict) else None
             if raw is None:
                 return None
+            # Report the REAL collateral. Never fabricate a balance: a fake number
+            # makes the bot size trades it can't afford, which the exchange then
+            # rejects in a retry loop. $0 means $0 — the bot places no orders.
             return float(raw) / 1_000_000.0
         except Exception as exc:
             print("[live] balance read failed:", exc)

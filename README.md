@@ -395,9 +395,14 @@ floored to ~$1.03 overbets if `SMALL_STAKE_MODE=floor`).
 | How you log in | `POLY_SIGNATURE_TYPE` | `POLY_FUNDER` should be |
 |---|---|---|
 | MetaMask / raw wallet | `0` | your wallet (EOA) address |
-| **Gmail / email (Magic)** — most common | `3` | your **Polymarket deposit/proxy address** |
-| Older browser proxy / contract wallet | `1` | the proxy contract address |
-| Gnosis Safe | `2` | the Safe proxy address |
+| **Gmail / email (Magic)** — most common | `1` | your **Polymarket deposit/proxy address** |
+| Gnosis Safe / browser Web3 | `2` | the Safe proxy address |
+
+> ⚠️ There is **no signature type 3**. Polymarket / py-order-utils define only
+> `0` (EOA), `1` (POLY_PROXY), `2` (POLY_GNOSIS_SAFE). Gmail/email/Magic logins
+> are **type 1**. Using "3" makes the CLOB treat the order as an ERC-1271
+> contract wallet and reject it with *"the order signer address has to be the
+> address of the API KEY"*.
 
 ### 3. Pre-flight: authenticate, approve, check balance (no trades)
 
@@ -476,7 +481,7 @@ Copy `.env.example` to `.env` and edit. All of these also have sensible defaults
 | **`SPREAD_FLOOR`** | `0.004` | minimum assumed half-spread, $/share |
 | `POLY_PRIVATE_KEY` | — | EOA private key (**live only**) |
 | `POLY_FUNDER` | — | collateral-holding address (**live only**) |
-| `POLY_SIGNATURE_TYPE` | `3` | `0`=MetaMask, `3`=Gmail/email, `1`=proxy, `2`=Safe |
+| `POLY_SIGNATURE_TYPE` | `1` | `0`=MetaMask EOA, `1`=Gmail/email (Magic proxy), `2`=Gnosis Safe |
 | `CHAIN_ID` | `137` | Polygon mainnet |
 
 ---
@@ -555,9 +560,13 @@ These are the difference between a fun experiment and losing money.
   before relying on live.
 - **Small bankrolls won't trade.** Polymarket's **$1.00 minimum order** means
   quarter-Kelly stakes on a tiny balance fall under it — fund **~$15–30+**.
-- **Type-3 (Gmail/Magic) live signing may not work out of the box.** These
-  POLY_1271 deposit wallets need ERC-1271/ERC-7739-wrapped signatures the stock
-  `py-clob-client` may not produce. **Verify a single $1 order fills first.**
+- **Gmail/Magic (email) live signing uses `signature_type=1` (POLY_PROXY).** The
+  EOA from your *exported* private key signs orders; your **proxy/deposit address**
+  (shown on the Deposit screen) is the `funder` that holds the USDC. This works
+  with the stock `py-clob-client` — **there is no "type 3".** Note the proxy must
+  actually hold **USDC.e on _Polygon_**: a Polymarket balance still sitting on
+  Ethereum / mid-bridge reads as **$0 tradeable collateral**. **Verify a $1 order
+  fills first.**
 - **The live path now does FAK with auto-retry and partial-fill parsing**, but
   two `PRODUCTION TODO`s in `executor.py` remain before scaling: reconciling the
   parsed fill against your real **on-chain token balance** (the response parse is

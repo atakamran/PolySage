@@ -75,7 +75,13 @@ class Bot:
         self._shutdown = False
 
         client = None
-        if cfg.is_live:
+        if cfg.is_live and cfg.is_v2:
+            # Polymarket V2 deposit-wallet flow (signature_type 3 / POLY_1271,
+            # pUSD). Deposit wallet derived from the key; it must already be
+            # deployed, funded and approved (done via the Polymarket UI / Bullpen).
+            from .auth_v2 import build_live_client_v2
+            client, _deposit_wallet = build_live_client_v2(cfg)
+        elif cfg.is_live:
             from .auth import build_live_client, ensure_allowances
             client = build_live_client(cfg)
             # Make sure the exchange can pull USDC; a missing allowance silently
@@ -83,7 +89,8 @@ class Bot:
             ensure_allowances(client, cfg)
         self.cost_model = CostModel.from_env()
         self.executor = Executor(cfg.mode, client, cost_model=self.cost_model,
-                                 realistic=cfg.realistic_fills)
+                                 realistic=cfg.realistic_fills,
+                                 signature_type=cfg.signature_type, v2=cfg.is_v2)
         # Last known good LIVE collateral balance (USDC). Seeds the live stops'
         # equity reference and is refreshed every loop; survives a transient read
         # failure so a bad API read can't spuriously trip a stop.
@@ -96,6 +103,11 @@ class Bot:
                 self.risk.peak_equity = bal
                 print(f"[live] starting USDC balance: ${bal:.2f} "
                       f"(stops reference this real balance)")
+                if bal <= 0:
+                    print("[live] WARNING: real collateral is $0.00 on Polygon. No "
+                          "live orders can fill until USDC.e is in your deposit "
+                          "wallet. Verify with `python tools/live_check.py` "
+                          "(sections [4]/[5]). The bot will run but place no trades.")
             else:
                 print("[live] WARNING: could not read starting balance; "
                       "account-level stops will use the first good read instead.")
@@ -384,11 +396,22 @@ class Bot:
         # spread free cash across the still-open slots so concurrent trades can't
         # overspend the account, and a final affordability guard keeps cash >= 0.
         equity, cash = self._account_equity_cash()
+        fixed = self.strategy.sizing.fixed_notional
 
-        if equity is None or cash is None:
+        if fixed > 0:
+            # Fixed-stake strategies (dip_snipe): spend a flat ~$1 per trade,
+            # bypassing the equity ladder AND the MIN_TRADE_USD floor so the
+            # snipe stays small. Still never stake more free cash than we hold.
+            min_trade = max(MIN_ORDER_USD, fixed)
+            if cash is not None and cash < min_trade:
+                return  # not enough free cash for even one snipe
+            notional = fixed
+            sizing_min_usd = fixed
+        elif equity is None or cash is None:
             # Live balance unreadable: fall back to the flat capped notional and
             # skip the cash-budget math (we can't trust a number we don't have).
             notional = min(self.cfg.notional_per_trade, self.cfg.max_notional)
+            sizing_min_usd = self.cfg.min_trade_usd
         else:
             if self.cfg.risk_per_trade_pct > 0:
                 notional = tiered_notional(equity, self.cfg.risk_per_trade_pct,
@@ -405,6 +428,7 @@ class Bot:
             notional = min(notional, budget)
             if budget < min_trade:
                 return  # not enough free cash to place a full minimum trade
+            sizing_min_usd = self.cfg.min_trade_usd
 
         sized = size_order(
             edge=edge,
@@ -413,7 +437,7 @@ class Bot:
             notional=notional,
             small_stake_mode=self.cfg.small_stake_mode,
             min_shares=market.min_size,
-            min_usd=self.cfg.min_trade_usd,
+            min_usd=sizing_min_usd,
         )
         if sized is None:
             return  # below the market minimum and configured to skip

@@ -120,6 +120,16 @@ def build_live_client(cfg: Config, *, refresh: bool = False, verbose: bool = Tru
     # Imported lazily so paper mode has zero hard dependency on the SDK.
     from py_clob_client.client import ClobClient
 
+    # "Just the private key" flow: when POLY_FUNDER is not explicitly set, derive
+    # the Polymarket Safe/Proxy wallets from the key and auto-pick whichever holds
+    # USDC.e on Polygon (exactly what clients like Bullpen do internally). An
+    # explicit POLY_FUNDER always wins, so power users can still pin a wallet.
+    if not os.getenv("POLY_FUNDER", "").strip():
+        from .proxy import detect_funder
+        eoa = eoa_address(cfg.private_key)
+        sig_type, funder, _bal = detect_funder(eoa, verbose=verbose)
+        cfg.signature_type, cfg.funder = sig_type, funder
+
     if verbose:
         print(f"[auth] signature_type={cfg.signature_type} "
               f"({_SIG_TYPE_NAMES.get(cfg.signature_type, '?')})")
@@ -174,7 +184,7 @@ def ensure_allowances(client, cfg: Config, verbose: bool = True) -> bool:
 
     Equivalent to the CLI's ``approve set``: without an allowance, the exchange
     cannot pull your USDC and every order is rejected. For Magic/proxy wallets
-    (signature types 1/2/3) the SDK drives this through the gasless relayer; for
+    (signature types 1/2) the SDK drives this through the gasless relayer; for
     a raw EOA (type 0) it triggers an on-chain approval that needs a little POL
     (MATIC) for gas. Returns True on success.
     """

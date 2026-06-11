@@ -27,7 +27,7 @@ assert s.oracle_delta > 0 and s.p_up > 0.5
 assert s.net_edge_up == s.gaussian_edge_up - 0.01  # cost flows through
 
 for name in ("four_minute_rule", "oracle_lag", "oracle_lag_pro",
-             "oracle_fusion", "oracle_quant"):
+             "oracle_fusion", "oracle_quant", "dip_snipe"):
     strat = get_strategy(name)
     entry = strat.entry(s)
     print(f"   {name:18} -> {entry.side if entry else 'no-entry'}")
@@ -54,6 +54,28 @@ sized = size_order(edge=s.net_edge_up, price=entry.price,
                    notional=5.0, small_stake_mode="floor")
 print(f"4) sized order: {sized.shares} shares @ {sized.price:.3f} = ${sized.usd:.2f}")
 assert sized.usd >= 1.0 and sized.shares == round(sized.shares, 4)
+
+# 4b) dip_snipe: a LATE confirmed up-spike (small time_left => high model
+# conviction) with the UP side still cheap -> snipe UP for a flat ~$1
+# (fixed_notional). A normal mid-priced 0.50 signal must NOT trigger it.
+snipe_sig = compute_signal(
+    asset="btc", spot_now=100_150.0, ptb=100_000.0,
+    yes_price=0.06, no_price=0.94, time_left=20.0, liquidity=300.0, cost=0.005,
+)
+dip = get_strategy("dip_snipe")
+dentry = dip.entry(snipe_sig)
+print(f"4b) dip_snipe on cheap+confident spike -> "
+      f"{dentry.side if dentry else 'no-entry'}  "
+      f"(P_up={snipe_sig.p_up:.3f} yes={snipe_sig.yes_price:.2f})")
+assert dentry and dentry.side == "UP", "dip_snipe should snipe the cheap UP longshot"
+assert dip.entry(s) is None, "dip_snipe must NOT fire on a mid-priced 0.50 signal"
+dsized = size_order(edge=snipe_sig.net_edge_up, price=dentry.price,
+                    kelly_fraction=dip.sizing.kelly_fraction,
+                    notional=dip.sizing.fixed_notional, small_stake_mode="floor",
+                    min_shares=5.0, min_usd=dip.sizing.fixed_notional)
+print(f"    snipe sized: {dsized.shares} sh @ {dsized.price:.3f} = ${dsized.usd:.2f} "
+      f"(~20x if it settles UP)")
+assert 1.0 <= dsized.usd <= 1.10, f"snipe stake should be ~$1, got ${dsized.usd}"
 
 # Cost model: a marketable buy crosses the ask + pays slippage.
 fill = buy_fill(quoted_ask=0.50, shares=10.0, liquidity=500.0, model=CostModel())

@@ -15,7 +15,8 @@ Usage:
     python run.py balance   # READ-ONLY: print your live on-chain USDC balance
 
 Overrides (work on any command, no need to edit .env):
-    --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion
+    --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion|
+               oracle_quant|dip_snipe
     --bankroll 100      --notional 5      --assets btc,eth,sol,xrp
 Examples:
     python run.py trade --strategy oracle_fusion --bankroll 250
@@ -115,7 +116,8 @@ def cmd_balance(cfg: Config) -> None:
     except Exception as exc:
         print(f"[balance] could not build live client: {exc}")
         return
-    bal = Executor("live", client).live_collateral_usd()
+    bal = Executor("live", client,
+                   signature_type=cfg.signature_type).live_collateral_usd()
     if bal is None:
         print("[balance] could not read balance (see any errors above). "
               "Check POLY_FUNDER and POLY_SIGNATURE_TYPE match your login.")
@@ -153,7 +155,8 @@ def cmd_auth(cfg: Config, argv) -> None:
     except Exception as exc:
         print(f"[auth] FAILED to authenticate: {exc}")
         print("  Check POLY_PRIVATE_KEY is correct and POLY_SIGNATURE_TYPE "
-              "matches how you log in to Polymarket (3 for email/Gmail).")
+              "matches how you log in to Polymarket (1 for email/Gmail/Magic, "
+              "2 for MetaMask/browser, 0 for a raw EOA).")
         return
     print("[auth] OK — connected to Polymarket CLOB. Creds cached in "
           "data/l2_creds.json. Next: 'python run.py approve' then 'balance'.")

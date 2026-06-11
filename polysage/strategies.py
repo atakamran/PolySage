@@ -42,6 +42,10 @@ class RiskParams:
 class SizingParams:
     kelly_fraction: float
     edge_estimate: float
+    # When > 0, every trade spends this flat USD notional instead of the
+    # equity-ladder / Kelly result (used by dip_snipe's small fixed-$ snipes).
+    # It bypasses MIN_TRADE_USD so a snipe stays tiny regardless of global sizing.
+    fixed_notional: float = 0.0
 
 
 class Strategy:
@@ -289,9 +293,66 @@ class OracleQuant(Strategy):
         return None
 
 
+# --------------------------------------------------------------------------- #
+# STRATEGY F — dip_snipe  (cheap longshot sniper, hold to settlement)
+# --------------------------------------------------------------------------- #
+class DipSnipe(Strategy):
+    """Buy a CHEAP side only when the oracle confirms a spike with HIGH
+    confidence, stake a flat ~$1, and hold to settlement for a big multiple.
+
+    The thesis: occasionally the CEX spot spikes hard one way while the
+    Polymarket book is still pricing the (about-to-win) side as a longshot.
+    The Gaussian model — which weights the move by how little time is left
+    (z = delta / (sigma·sqrt(t/300))) — turns very confident late in the
+    window, so a late spike yields p≈0.8–0.95 while the side still trades at a
+    few cents. We snipe that gap.
+
+    Asymmetric by design: max loss is the ~$1 stake, max win is settlement at
+    $1.00/share. Buying at $0.05 and settling at $1.00 ≈ 20x; at $0.10 ≈ 10x.
+    Tighten PRICE_MAX / raise P_CONF for rarer, bigger multiples; loosen them
+    for more frequent, smaller snipes.
+    """
+
+    name = "dip_snipe"
+    # No early stop — a $1 longshot is meant to ride to resolution; the lock
+    # below banks a near-certain win before a last-second reversal.
+    risk = RiskParams(stop_loss=1.0, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=3, max_positions=6)
+    # fixed_notional makes every snipe ~$1 regardless of the global ladder.
+    sizing = SizingParams(kelly_fraction=0.5, edge_estimate=0.5, fixed_notional=1.0)
+
+    P_CONF = 0.80        # model conviction floor on our side ("high confidence")
+    PRICE_MAX = 0.15     # only buy cheap longshots (0.05≈20x, 0.10≈10x, 0.15≈6.7x)
+    DELTA_MIN = 0.0012   # require a real confirmed CEX spike in our direction
+    T_LO, T_HI = 6, 250  # leave a moment to fill; snipes cluster late in window
+    LIQ_MIN = 20.0       # a $1 order needs almost no depth
+
+    def entry(self, s: Signal) -> Optional[Entry]:
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        # UP longshot: confirmed up-spike, model very confident UP, UP still cheap.
+        if (s.oracle_delta >= self.DELTA_MIN and s.p_up >= self.P_CONF
+                and 0.0 < s.yes_price <= self.PRICE_MAX and s.net_edge_up > 0):
+            return Entry("UP", "up", s.yes_price)
+        # DOWN — mirror.
+        if (s.oracle_delta <= -self.DELTA_MIN and s.p_down >= self.P_CONF
+                and 0.0 < s.no_price <= self.PRICE_MAX and s.net_edge_no > 0):
+            return Entry("DOWN", "dn", s.no_price)
+        return None
+
+    def should_exit(self, pnl_pct, peak_pnl_pct, s):
+        # Ride to settlement (the bot settles automatically at t_end) so the
+        # full $1.00/share multiple is captured. Only bail early to LOCK a win
+        # that has essentially already happened — the price ran to the top, so
+        # bank the large multiple rather than risk a final-second reversal.
+        if pnl_pct >= 12.0:   # ~ +1200%: a ~$0.06 entry now marks near $0.80+
+            return f"lock_win (+{pnl_pct * 100:.0f}%)"
+        return None
+
+
 _REGISTRY = {
     s.name: s for s in (FourMinuteRule(), OracleLag(), OracleLagPro(),
-                        OracleFusion(), OracleQuant())
+                        OracleFusion(), OracleQuant(), DipSnipe())
 }
 
 

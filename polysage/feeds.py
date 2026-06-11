@@ -59,10 +59,13 @@ class SpotFeed:
         self.vol.update(asset, price, now)
 
     def start(self) -> None:
+        # Binance's trade WS gives the lowest latency (best for the live edge)
+        # but is geo-blocked in some regions (HTTP 451). The REST poll is the
+        # reliable baseline/fallback and ALWAYS runs; the WS naturally wins
+        # whenever it is delivering ticks.
         if self.source in ("auto", "binance"):
             threading.Thread(target=self._binance_ws, daemon=True).start()
-        if self.source in ("auto", "cryptocompare"):
-            threading.Thread(target=self._cryptocompare_poll, daemon=True).start()
+        threading.Thread(target=self._rest_poll, daemon=True).start()
 
     # -- Binance WebSocket (primary) ------------------------------------- #
     def _binance_ws(self) -> None:
@@ -95,33 +98,67 @@ class SpotFeed:
                 pass
             time.sleep(5)
 
-    # -- CryptoCompare REST poll (fallback) ------------------------------ #
-    def _cryptocompare_poll(self) -> None:
-        fsyms = ",".join(a.upper() for a in self.assets)
-        url = "https://min-api.cryptocompare.com/data/pricemulti"
-        params = {"fsyms": fsyms, "tsyms": "USD"}
-        # CryptoCompare authenticates via the "Authorization: Apikey <key>" header
-        # (the canonical method). Without a key, keyless requests now 401 in some
-        # regions, so a valid key is effectively required.
-        headers = {}
+    # -- REST poll (reliable fallback; works where the WS is geo-blocked) -- #
+    _COINGECKO_IDS = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana",
+                      "xrp": "ripple", "doge": "dogecoin", "bnb": "binancecoin"}
+
+    def _rest_poll(self) -> None:
+        """Poll spot via REST, trying several public providers until one answers.
+
+        Binance's trade WS is geo-blocked in some regions and CryptoCompare now
+        401s without a valid key — either of which silently starves the feed and
+        stops the bot trading. This loop guarantees a working price source by
+        falling through Binance REST -> CoinGecko -> CryptoCompare(key).
+        """
+        providers = [("binance-rest", self._fetch_binance_rest),
+                     ("coingecko", self._fetch_coingecko)]
         if self._cc_key:
-            headers["authorization"] = f"Apikey {self._cc_key}"
-        announced = False
+            providers.append(("cryptocompare", self._fetch_cryptocompare))
+        active = ""
         while True:
-            try:
-                r = requests.get(url, params=params, headers=headers, timeout=8)
-                r.raise_for_status()
-                data = r.json()
-                for a in self.assets:
-                    px = data.get(a.upper(), {}).get("USD")
-                    if px:
-                        self._record(a, float(px))
-                if not announced:
-                    print("[spot] CryptoCompare fallback feed active.")
-                    announced = True
-            except Exception as exc:
-                print("[cryptocompare] poll error:", exc)
-            time.sleep(2)
+            got = False
+            for name, fetch in providers:
+                try:
+                    prices = fetch()
+                except Exception:
+                    prices = None
+                if prices:
+                    for a, px in prices.items():
+                        self._record(a, px)
+                    got = True
+                    if active != name:
+                        print(f"[spot] REST feed active via {name}.")
+                        active = name
+                    break
+            time.sleep(2 if got else 6)
+
+    def _fetch_binance_rest(self) -> Dict[str, float]:
+        rev = {BINANCE_SYMBOLS[a].upper(): a for a in self.assets if a in BINANCE_SYMBOLS}
+        r = requests.get("https://api.binance.com/api/v3/ticker/price",
+                         params={"symbols": json.dumps(list(rev))}, timeout=8)
+        r.raise_for_status()
+        return {rev[row["symbol"]]: float(row["price"])
+                for row in r.json() if row.get("symbol") in rev}
+
+    def _fetch_coingecko(self) -> Dict[str, float]:
+        want = {a: self._COINGECKO_IDS[a] for a in self.assets if a in self._COINGECKO_IDS}
+        r = requests.get("https://api.coingecko.com/api/v3/simple/price",
+                         params={"ids": ",".join(want.values()), "vs_currencies": "usd"},
+                         timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        return {a: float(data[cid]["usd"]) for a, cid in want.items()
+                if data.get(cid, {}).get("usd")}
+
+    def _fetch_cryptocompare(self) -> Dict[str, float]:
+        headers = {"authorization": f"Apikey {self._cc_key}"} if self._cc_key else {}
+        r = requests.get("https://min-api.cryptocompare.com/data/pricemulti",
+                         params={"fsyms": ",".join(a.upper() for a in self.assets),
+                                 "tsyms": "USD"}, headers=headers, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        return {a: float(data[a.upper()]["USD"]) for a in self.assets
+                if data.get(a.upper(), {}).get("USD")}
 
 
 # Backwards-compatible alias.

@@ -1,8 +1,9 @@
 """Central configuration, loaded once from the environment / .env file.
 
-Paper mode reads NO secrets. Live mode additionally requires POLY_PRIVATE_KEY
-and POLY_FUNDER. We validate eagerly so a misconfigured live run fails loudly
-at startup instead of silently doing nothing.
+Paper mode reads NO secrets. Live mode requires ONLY POLY_PRIVATE_KEY: the key
+signs orders AND its own EOA address holds the USDC collateral, so the funder is
+derived automatically from the key. (Polymarket's old "Version 1" auth, which
+needed a separate POLY_FUNDER + POLY_SIGNATURE_TYPE, is deprecated.) We validate
 """
 from __future__ import annotations
 
@@ -42,6 +43,7 @@ VALID_STRATEGIES = (
     "oracle_lag_pro",
     "oracle_fusion",
     "oracle_quant",
+    "dip_snipe",
 )
 
 
@@ -115,9 +117,25 @@ class Config:
     # only to reproduce the old "optimistic" fills.
     realistic_fills: bool = True
 
+    def __post_init__(self) -> None:
+        # v2 auth: the funder/maker auto-derives to the key's own EOA whenever
+        # POLY_FUNDER is blank. Done here (not just in validate/load) so EVERY
+        # construction path — including tools that build Config() directly — gets
+        # a usable funder and never signs with an empty maker address. Skipped for
+        # the type-3 deposit-wallet flow, where the funder is the derived deposit
+        # wallet (resolved in auth_v2), NOT the EOA.
+        if (self.is_live and self.private_key and not self.funder
+                and not self.is_v2):
+            self.funder = _eoa_of(self.private_key)
+
     @property
     def is_live(self) -> bool:
         return self.mode == "live"
+
+    @property
+    def is_v2(self) -> bool:
+        """True for the Polymarket V2 deposit-wallet flow (signature_type 3)."""
+        return self.signature_type == 3
 
     @classmethod
     def load(cls) -> "Config":
@@ -145,12 +163,6 @@ class Config:
             hard_floor=_get_float("HARD_FLOOR", 0.0),
             realistic_fills=_get("REALISTIC_FILLS", "true").lower() not in ("0", "false", "no"),
         )
-        # Auto-funder: for a plain EOA wallet (signature_type 0) the wallet that
-        # signs is also the wallet that holds the USDC, so POLY_FUNDER is just the
-        # EOA address. Derive it automatically when left blank so the user never
-        # has to paste it for an EOA setup.
-        if cfg.is_live and cfg.private_key and not cfg.funder and cfg.signature_type == 0:
-            cfg.funder = _eoa_of(cfg.private_key)
         cfg.validate()
         return cfg
 
@@ -175,21 +187,22 @@ class Config:
         if self.is_live:
             if not self.private_key:
                 raise ValueError("LIVE mode requires POLY_PRIVATE_KEY")
-            if not self.funder:
+            # v2 auth: the private key is the only required secret. When POLY_FUNDER
+            # is left blank we auto-derive the maker/funder to the key's own EOA
+            # address (exactly what the py-clob-client SDK does by default). Setting
+            # POLY_FUNDER + POLY_SIGNATURE_TYPE is only needed for the legacy
+            # Polymarket proxy (email/Magic = 1) or Safe (browser = 2) flows where
+            # the collateral sits in a separate proxy wallet.
+            # Type 3 (V2 deposit wallet) needs no funder here — auth_v2 derives the
+            # deposit wallet from the key. For 0/1/2 fall back to the EOA when blank.
+            if not self.funder and not self.is_v2:
+                self.funder = _eoa_of(self.private_key)
+            if self.signature_type not in (0, 1, 2, 3):
                 raise ValueError(
-                    "LIVE mode needs a collateral wallet. For a plain EOA wallet "
-                    "(POLY_SIGNATURE_TYPE=0) leave POLY_FUNDER blank and it is set "
-                    "automatically to your wallet address. For a Polymarket proxy "
-                    "(type 1 email/Magic, type 2 browser) set POLY_FUNDER to the "
-                    "proxy/deposit address the collateral actually sits in."
-                )
-            if self.signature_type not in (0, 1, 2):
-                raise ValueError(
-                    f"POLY_SIGNATURE_TYPE={self.signature_type} is invalid. "
-                    "Polymarket defines only three types: 0 (EOA / raw private-key "
-                    "wallet), 1 (POLY_PROXY — email/Gmail/Magic deposit wallets), "
-                    "2 (POLY_GNOSIS_SAFE — MetaMask/browser Web3 login). There is "
-                    "no type 3. For an email/Gmail login the correct value is 1."
+                    f"POLY_SIGNATURE_TYPE={self.signature_type} is invalid. Valid "
+                    "types: 0 (EOA / raw private-key wallet), 1 (POLY_PROXY — "
+                    "email/Gmail/Magic), 2 (POLY_GNOSIS_SAFE — browser Web3), "
+                    "3 (POLY_1271 — V2 deposit wallet holding pUSD)."
                 )
             if self.signature_type == 0 and self.funder.lower() != _eoa_of(self.private_key).lower():
                 raise ValueError(
