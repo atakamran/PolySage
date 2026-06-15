@@ -214,15 +214,29 @@ def cmd_sim(cfg: Config, argv) -> None:
 
 def main() -> int:
     args = sys.argv[1:]
-    command = args[0] if args else "trade"
+    # Default to `trade` when no command is given OR when the first token is a
+    # flag (e.g. `python run.py --bankroll 15`), so flag-only invocations run the
+    # bot instead of being mistaken for an unknown command.
+    command = args[0] if (args and not args[0].startswith("-")) else "trade"
 
     try:
         cfg = Config.load()
         cfg = apply_overrides(cfg, args)
     except ValueError as exc:
+        from polysage.logx import init_logging
+        init_logging(to_file=False)
         print(f"[config error] {exc}")
         print(f"  valid strategies: {', '.join(VALID_STRATEGIES)}")
         return 2
+
+    # Pretty, timestamped logs (+ a teed data/logs/<mode>_*.log for the
+    # long-running commands). One-shot commands stay terminal-only.
+    from polysage.logx import init_logging
+    long_running = command in ("trade", "run", "watch", "sim")
+    log_path = init_logging(mode="live" if cfg.is_live else "paper",
+                            to_file=long_running)
+    if log_path:
+        print(f"[log] session log -> {log_path}")
 
     try:
         if command == "reset":

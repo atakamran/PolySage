@@ -196,40 +196,74 @@ class OracleLagPro(Strategy):
 # --------------------------------------------------------------------------- #
 class OracleFusion(Strategy):
     name = "oracle_fusion"
-    risk = RiskParams(stop_loss=0.05, take_profit=0.15, hold_to_expiry=False,
-                      cooldown_secs=15, max_positions=4,
-                      profit_lock=True, profit_lock_pct=0.60, profit_risk_pct=0.20)
+    # Hold these 5-minute binaries to settlement by DEFAULT: they pay $1/$0 in
+    # minutes, so selling early into the bid-ask spread just pays the spread
+    # twice. The "best sell" exit below only sells (a) to bank a win near its
+    # peak bid, or (b) to salvage partial value from a side that is clearly
+    # collapsing to $0 — it never dumps on the small paper loss a fresh fill
+    # shows from the spread.
+    risk = RiskParams(stop_loss=0.45, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=15, max_positions=4)
     sizing = SizingParams(kelly_fraction=0.25, edge_estimate=0.08)
 
+    # Exit tuning. Marks are on the live BID (what you'd actually receive); entry
+    # crossed the ASK, so a just-opened position reads ~ -spread% instantly —
+    # that is exactly why we must NOT stop on small negatives.
+    LOCK_ARM = 0.20       # arm a trailing take once the bid is +20% over entry
+    LOCK_GIVEBACK = 0.10  # ...then sell only when it slips 10% off that peak
+    SALVAGE_STOP = 0.45   # cut a clearly-losing side (bid deep below entry) to
+                          # recover the remaining cents instead of riding to $0
+
+    # Entry edge gates. The OLD rules fired on delta alone (a "model optional"
+    # branch) and on GROSS edge, which is exactly how the bot kept buying ~50/50
+    # books at ~0.51 — a guaranteed loser against the real, independent oracle.
+    # Now EVERY entry must clear a NET edge (after spread+slippage+fee), a model-
+    # conviction floor, and a deeper-book minimum (better real fills, less adverse
+    # selection). This is the lever that raises the real win rate.
+    NET_EDGE_MIN = 0.04   # model edge that survives costs
+    P_CONF = 0.58         # model must be at least this sure of our side
+    PRICE_LO, PRICE_HI = 0.12, 0.88
+    LIQ_MIN = 150.0
+
     def entry(self, s: Signal) -> Optional[Entry]:
-        # Shared gate: stay in the final 4 minutes, leave time to fill.
-        if not (20 <= s.time_left <= 240):
+        # Stay in the final ~4 minutes with time to fill, and only in a book deep
+        # enough to enter AND exit without a thin-book haircut.
+        if not (20 <= s.time_left <= 240 and s.liquidity >= self.LIQ_MIN):
             return None
-        # UP — fusion (delta + model)
-        if (s.oracle_delta > 0.0012 and s.gaussian_edge_up > 0.03
-                and s.yes_price < 0.92 and s.time_left <= 200 and s.liquidity >= 50):
+        # UP — confirmed CEX up-move AND model conviction AND net edge after cost.
+        if (s.oracle_delta > 0.0012 and s.p_up >= self.P_CONF
+                and s.net_edge_up >= self.NET_EDGE_MIN
+                and self.PRICE_LO <= s.yes_price <= self.PRICE_HI):
             return Entry("UP", "up", s.yes_price)
-        # UP — strong (model optional)
-        if (s.oracle_delta > 0.004 and s.yes_price < 0.88 and s.liquidity > 80):
-            return Entry("UP", "up", s.yes_price)
-        # DOWN — mirror
-        if (s.oracle_delta < -0.0012 and s.gaussian_edge_no > 0.03
-                and s.no_price < 0.92 and s.time_left <= 200 and s.liquidity >= 50):
-            return Entry("DOWN", "dn", s.no_price)
-        if (s.oracle_delta < -0.004 and s.no_price < 0.88 and s.liquidity > 80):
+        # DOWN — mirror.
+        if (s.oracle_delta < -0.0012 and s.p_down >= self.P_CONF
+                and s.net_edge_no >= self.NET_EDGE_MIN
+                and self.PRICE_LO <= s.no_price <= self.PRICE_HI):
             return Entry("DOWN", "dn", s.no_price)
         return None
 
     def should_exit(self, pnl_pct, peak_pnl_pct, s):
-        if pnl_pct >= 0.15:
-            return f"take_profit (+{pnl_pct * 100:.0f}%)"
-        if pnl_pct <= -0.05:
-            return f"stop_loss ({pnl_pct * 100:.0f}%)"
-        # Profit-lock trailing stop.
-        if peak_pnl_pct >= 0.60 and pnl_pct <= peak_pnl_pct - 0.20:
-            return f"profit_lock (peak +{peak_pnl_pct * 100:.0f}%)"
-        if s.time_left < 20:
-            return "time_exit (<20s)"
+        # "Best sell" exit for 5-minute binaries — three cases, in priority order.
+        #
+        # 1) RIDE A WINNER, SELL NEAR ITS BEST PRICE. Once the bid has run up
+        #    (LOCK_ARM), keep holding while it climbs and sell only when it gives
+        #    back a little from the peak. This banks close to the high bid instead
+        #    of dumping at the first +15% tick — the old logic sold winners early
+        #    into the spread and left most of the move (and many full $1 wins) on
+        #    the table.
+        if peak_pnl_pct >= self.LOCK_ARM and pnl_pct <= peak_pnl_pct - self.LOCK_GIVEBACK:
+            return f"lock_win (peak +{peak_pnl_pct * 100:.0f}%, now {pnl_pct * 100:+.0f}%)"
+        # 2) SALVAGE A CLEAR LOSER. If the bid has collapsed far below entry the
+        #    side is almost certainly resolving to $0, so sell now to recover the
+        #    remaining cents rather than holding to a total loss. We deliberately
+        #    do NOT trip on small negatives — that is just the bid-ask spread on a
+        #    fresh fill, and tripping there is what bled the account.
+        if pnl_pct <= -self.SALVAGE_STOP:
+            return f"salvage_stop ({pnl_pct * 100:.0f}%)"
+        # 3) OTHERWISE HOLD TO SETTLEMENT. Winners collect the full $1.00/share,
+        #    no exit spread is crossed, and there is no thin-book dump. The bot's
+        #    settlement path books $1/$0 and the win auto-redeems on-chain — the
+        #    same outcome path paper models, so live and paper now behave alike.
         return None
 
 

@@ -44,21 +44,43 @@ class Bot:
         self._await_resolution: Dict[str, float] = {}
         self._data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
         self._state_path = os.path.join(self._data_dir, "paper_account.json")
-        # Continue the saved paper account across runs (reset via `run.py reset`).
-        self.ledger = (Ledger.load(self._state_path, cfg.paper_bankroll)
-                       if not cfg.is_live else Ledger(starting_cash=cfg.paper_bankroll))
+        self._live_state_path = os.path.join(self._data_dir, "live_account.json")
+        # Persistent LIVE trade stats, cumulative across runs (paper uses self.ledger).
+        self._live_realized = 0.0
+        self._live_wins = 0
+        self._live_losses = 0
+        self._live_fees = 0.0
+        self._live_slippage = 0.0
+        if cfg.is_live:
+            self._load_live_account()
+            self.ledger = Ledger(starting_cash=cfg.paper_bankroll)  # unused in live
+        else:
+            # Continue the saved paper account across runs (reset via `run.py reset`),
+            # BUT honor a changed PAPER_BANKROLL: if the saved account was anchored to
+            # a different starting bankroll, re-anchor to the configured one so a plain
+            # `python run.py` always reflects the bankroll set in .env (no stale $100).
+            self.ledger = Ledger.load(self._state_path, cfg.paper_bankroll)
+            if abs(self.ledger.starting_cash - cfg.paper_bankroll) > 0.005:
+                print(f"[paper] bankroll changed ${self.ledger.starting_cash:.2f} "
+                      f"-> ${cfg.paper_bankroll:.2f}: re-anchoring the paper account "
+                      f"to ${cfg.paper_bankroll:.2f}.")
+                self.ledger = Ledger(starting_cash=cfg.paper_bankroll)
+                try:
+                    self.ledger.save(self._state_path)
+                except Exception as exc:
+                    print("[state] save error:", exc)
         self._last_report = 0.0
         self._equity_points: list = []
-        self._trade_log = None
-        self._equity_chart = None
-        if not cfg.is_live:
-            self._trade_log = self._init_trade_log()
-            self._equity_chart = self._trade_log.replace(
-                "paper_trades_", "equity_").replace(".csv", ".html")
-        # Equity reference for the account-level stops: where this account
-        # stands right now (cash, no positions open yet). For a continued paper
-        # account that's starting_cash + saved realized PnL.
-        start_equity = self.ledger.cash if not cfg.is_live else cfg.paper_bankroll
+        # Log every trade + chart equity in BOTH modes (live -> live_trades_*.csv,
+        # paper -> paper_trades_*.csv).
+        self._trade_log = self._init_trade_log()
+        self._equity_chart = (self._trade_log
+                              .replace("paper_trades_", "equity_")
+                              .replace("live_trades_", "equity_")
+                              .replace(".csv", ".html"))
+        # Equity reference for the account-level stops: where this account stands
+        # right now. For live it's overwritten with the real balance once read.
+        start_equity = cfg.paper_bankroll if cfg.is_live else self.ledger.cash
         self.risk = RiskManager(
             daily_loss_limit=cfg.daily_loss_limit,
             max_concurrent_positions=min(cfg.max_concurrent_positions,
@@ -116,43 +138,93 @@ class Bot:
         data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
         os.makedirs(data_dir, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        path = os.path.join(data_dir, f"paper_trades_{stamp}.csv")
+        prefix = "live_trades_" if self.cfg.is_live else "paper_trades_"
+        path = os.path.join(data_dir, f"{prefix}{stamp}.csv")
         with open(path, "w", encoding="utf-8") as f:
             f.write("utc_time,slug,asset,side,shares,entry,exit,pnl_usd,"
                     "fee_usd,slippage_usd,reason,equity,cash,realized_pnl,"
                     "wins,losses\n")
-        print(f"[log] paper trades -> {path}")
+        print(f"[log] {'live' if self.cfg.is_live else 'paper'} trades -> {path}")
         return path
+
+    def _account_snapshot(self):
+        """(equity, cash, realized, wins, losses) for whichever account is active,
+        without forcing a network read (uses the cached live balance)."""
+        if self.cfg.is_live:
+            cash = self._live_cash if self._live_cash is not None else 0.0
+            open_val = sum(p.shares * p.last_mark for p in self.positions.values())
+            return (cash + open_val, cash, self._live_realized,
+                    self._live_wins, self._live_losses)
+        return (self.ledger.equity(self.positions.values()), self.ledger.cash,
+                self.ledger.realized_pnl, self.ledger.wins, self.ledger.losses)
 
     def _append_trade_log(self, trade: Trade) -> None:
         if not self._trade_log:
             return
-        eq = self.ledger.equity(self.positions.values())
+        eq, cash, realized, wins, losses = self._account_snapshot()
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with open(self._trade_log, "a", encoding="utf-8") as f:
-            f.write(f"{ts},{trade.slug},{trade.asset},{trade.side},{trade.shares},"
-                    f"{trade.entry:.4f},{trade.exit:.4f},{trade.pnl:.2f},"
-                    f"{trade.fee:.4f},{trade.slippage:.4f},"
-                    f"{trade.reason},{eq:.2f},{self.ledger.cash:.2f},"
-                    f"{self.ledger.realized_pnl:.2f},{self.ledger.wins},"
-                    f"{self.ledger.losses}\n")
+        try:
+            with open(self._trade_log, "a", encoding="utf-8") as f:
+                f.write(f"{ts},{trade.slug},{trade.asset},{trade.side},{trade.shares},"
+                        f"{trade.entry:.4f},{trade.exit:.4f},{trade.pnl:.2f},"
+                        f"{trade.fee:.4f},{trade.slippage:.4f},"
+                        f"{trade.reason},{eq:.2f},{cash:.2f},"
+                        f"{realized:.2f},{wins},{losses}\n")
+        except Exception as exc:
+            print("[log] trade log write error:", exc)
 
     def _record_equity(self) -> None:
-        """Snapshot current equity and refresh the live HTML chart."""
-        if self.cfg.is_live or not self._equity_chart:
+        """Snapshot current equity, persist the account, refresh the HTML chart.
+        Works in BOTH modes: paper -> paper_account.json, live -> live_account.json."""
+        if not self._equity_chart:
             return
-        eq = self.ledger.equity(self.positions.values())
+        eq, _cash, _r, _w, _l = self._account_snapshot()
         self._equity_points.append((time.time(), eq))
         try:
-            self.ledger.save(self._state_path)
+            if self.cfg.is_live:
+                self._save_live_account()
+                starting = self.risk.starting_equity or eq
+            else:
+                self.ledger.save(self._state_path)
+                starting = self.ledger.starting_cash
         except Exception as exc:
             print("[state] save error:", exc)
+            starting = eq
         try:
             render_equity_html(self._equity_points, self._equity_chart,
-                               starting=self.ledger.starting_cash,
-                               strategy=self.strategy.name)
+                               starting=starting, strategy=self.strategy.name)
         except Exception as exc:
             print("[chart] render error:", exc)
+
+    # --- persistent LIVE account stats (cumulative across runs) ----------- #
+    def _load_live_account(self) -> None:
+        import json
+        try:
+            with open(self._live_state_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            self._live_realized = float(d.get("realized_pnl", 0.0))
+            self._live_wins = int(d.get("wins", 0))
+            self._live_losses = int(d.get("losses", 0))
+            self._live_fees = float(d.get("total_fees", 0.0))
+            self._live_slippage = float(d.get("total_slippage", 0.0))
+        except (FileNotFoundError, ValueError, KeyError):
+            pass  # first live run — counters stay at zero.
+
+    def _save_live_account(self) -> None:
+        import json
+        os.makedirs(os.path.dirname(self._live_state_path), exist_ok=True)
+        tmp = self._live_state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "realized_pnl": round(self._live_realized, 4),
+                "wins": self._live_wins,
+                "losses": self._live_losses,
+                "total_fees": round(self._live_fees, 4),
+                "total_slippage": round(self._live_slippage, 4),
+                "last_balance": round(self._live_cash, 4) if self._live_cash is not None else None,
+                "updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }, f, indent=2)
+        os.replace(tmp, self._live_state_path)
 
     # ------------------------------------------------------------------ #
     def start(self) -> None:
@@ -166,8 +238,13 @@ class Bot:
                   f"realized ${self.ledger.realized_pnl:+.2f}, "
                   f"W/L {self.ledger.wins}/{self.ledger.losses})")
             print(" (continuing saved account - use `run.py reset` to start over)")
-            if self._equity_chart:
-                print(f" live equity chart: {self._equity_chart}")
+        else:
+            print(f" live account (saved): cumulative realized "
+                  f"${self._live_realized:+.2f}  "
+                  f"W/L {self._live_wins}/{self._live_losses}  "
+                  f"-> {self._live_state_path}")
+        if self._equity_chart:
+            print(f" equity chart: {self._equity_chart}")
         print("=" * 64)
 
         self._install_sigint_handler()
@@ -216,11 +293,13 @@ class Bot:
             # settles we save and exit.
             if self._shutdown and not self.positions:
                 print("[shutdown] all positions closed — exiting.")
-                if not self.cfg.is_live:
-                    try:
+                try:
+                    if self.cfg.is_live:
+                        self._save_live_account()
+                    else:
                         self.ledger.save(self._state_path)
-                    except Exception as exc:
-                        print("[state] save error:", exc)
+                except Exception as exc:
+                    print("[state] save error:", exc)
                 return
 
             feed_ok = (self.feed.last_tick_ts > 0
@@ -331,6 +410,8 @@ class Bot:
             else:
                 print("[account] LIVE balance unreadable this cycle "
                       "(using last known value for stops).")
+            # Periodically snapshot the live equity chart + persist live_account.json.
+            self._record_equity()
         feed_state = "ok" if feed_ok else "STALE/waiting"
         sig = {k: round(v, 4) for k, v in self.feed.vol.snapshot().items()}
         print(f"[status] markets tracked={len(self.markets)} "
@@ -525,15 +606,28 @@ class Bot:
         self.risk.record_realized(res.realized_usd)
         self.risk.on_close()
         self.positions.pop(slug, None)
+        trade = Trade(slug=slug, asset=pos.asset, side=pos.side,
+                      shares=pos.shares, entry=pos.entry, exit=res.exit_price,
+                      pnl=res.realized_usd, reason=reason,
+                      fee=pos.entry_fee + res.fee_usd,
+                      slippage=pos.entry_slippage + res.slippage_usd)
         if not self.cfg.is_live:
-            trade = Trade(slug=slug, asset=pos.asset, side=pos.side,
-                          shares=pos.shares, entry=pos.entry, exit=res.exit_price,
-                          pnl=res.realized_usd, reason=reason,
-                          fee=pos.entry_fee + res.fee_usd,
-                          slippage=pos.entry_slippage + res.slippage_usd)
             self.ledger.on_close(trade, res.proceeds_usd)
             self._append_trade_log(trade)
             self._record_equity()
             print(self.ledger.summary(self.positions.values()))
         else:
-            print(f"[pnl] day total: {self.risk.day_pnl:+.2f} USD")
+            # LIVE: keep cumulative stats + write the trade to live_trades_*.csv and
+            # persist live_account.json so live history is saved like paper.
+            self._live_realized += res.realized_usd
+            self._live_fees += trade.fee
+            self._live_slippage += trade.slippage
+            if res.realized_usd >= 0:
+                self._live_wins += 1
+            else:
+                self._live_losses += 1
+            self._append_trade_log(trade)
+            self._record_equity()
+            print(f"[pnl] day total: {self.risk.day_pnl:+.2f} USD | "
+                  f"live realized ${self._live_realized:+.2f} "
+                  f"W/L {self._live_wins}/{self._live_losses}")
