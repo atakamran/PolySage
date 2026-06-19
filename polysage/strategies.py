@@ -75,38 +75,68 @@ class Strategy:
 # STRATEGY A — four_minute_rule
 # --------------------------------------------------------------------------- #
 class FourMinuteRule(Strategy):
+    """Trade the FINAL FOUR MINUTES, where the move that has already happened is
+    the best predictor of settlement.
+
+    The old version almost never fired on real data: it demanded a big 0.15%+
+    oracle move AND a 5c GROSS edge AND the last 3 minutes, all at once. Real
+    Polymarket books reprice fast, so by the time such a move shows up the edge
+    has collapsed — and because it gated on gross (not net) edge, the rare fills
+    it did take were often -EV after spread+slippage+fee.
+
+    The rebuilt rule keeps the "4-minute" identity but is cost-aware and fires at
+    a healthy rate. Its one distinctive idea: confidence in the already-happened
+    CEX move RISES as the clock runs out (less time for the oracle to reverse it),
+    so the required net edge / conviction RELAX late in the window and TIGHTEN
+    early. Every entry must clear a NET edge (after costs), a conviction floor,
+    and a same-direction CEX confirmation; positions are then HELD TO SETTLEMENT
+    (these binaries pay $1/$0, so an early sell just pays the spread twice), with
+    a trailing lock to bank a big run and only a catastrophic early stop.
+    """
+
     name = "four_minute_rule"
-    risk = RiskParams(stop_loss=0.10, take_profit=0.95, hold_to_expiry=True,
-                      cooldown_secs=10, max_positions=6)
-    sizing = SizingParams(kelly_fraction=0.30, edge_estimate=0.15)
+    # Hold to settlement; trailing profit-lock banks a winner near its peak.
+    risk = RiskParams(stop_loss=0.55, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=8, max_positions=6,
+                      profit_lock=True, profit_lock_pct=0.45, profit_risk_pct=0.12)
+    sizing = SizingParams(kelly_fraction=0.30, edge_estimate=0.05)
+
+    PRICE_LO, PRICE_HI = 0.12, 0.90
+    LIQ_MIN = 100.0
+    T_LO, T_HI = 12, 240          # the final four minutes (12s..4min left)
+    T_LOCKED = 90                 # last 90s: the move is all but locked
+    # (net_edge_min, p_conviction, |oracle_delta| min) per regime.
+    LATE = (0.015, 0.54, 0.0)     # <=90s left: relax — little time to reverse
+    EARLY = (0.030, 0.57, 0.0008)  # 90-240s left: demand a clearer confirmed lead
 
     def entry(self, s: Signal) -> Optional[Entry]:
-        # UP — gaussian lead
-        if (s.gaussian_edge_up > 0.05 and s.oracle_delta > 0.0015
-                and 0.10 < s.yes_price < 0.94 and 8 < s.time_left < 180
-                and s.liquidity > 50):
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        need_edge, need_p, need_delta = self.LATE if s.time_left <= self.T_LOCKED else self.EARLY
+        # UP — same-direction CEX lead, model conviction, net edge after cost.
+        if (s.oracle_delta >= need_delta and s.p_up >= need_p
+                and s.net_edge_up >= need_edge
+                and self.PRICE_LO <= s.yes_price <= self.PRICE_HI):
             return Entry("UP", "up", s.yes_price)
-        # UP — strong lead
-        if (s.gaussian_edge_up > 0.10 and s.oracle_delta > 0.003
-                and 0.08 < s.yes_price < 0.95 and 8 < s.time_left < 200
-                and s.liquidity > 30):
-            return Entry("UP", "up", s.yes_price)
-        # DOWN — mirror
-        if (s.gaussian_edge_no > 0.05 and s.oracle_delta < -0.0015
-                and 0.10 < s.no_price < 0.94 and 8 < s.time_left < 180
-                and s.liquidity > 50):
-            return Entry("DOWN", "dn", s.no_price)
-        if (s.gaussian_edge_no > 0.10 and s.oracle_delta < -0.003
-                and 0.08 < s.no_price < 0.95 and 8 < s.time_left < 200
-                and s.liquidity > 30):
+        # DOWN — mirror.
+        if (s.oracle_delta <= -need_delta and s.p_down >= need_p
+                and s.net_edge_no >= need_edge
+                and self.PRICE_LO <= s.no_price <= self.PRICE_HI):
             return Entry("DOWN", "dn", s.no_price)
         return None
 
     def should_exit(self, pnl_pct, peak_pnl_pct, s):
-        if pnl_pct > 0.80:
-            return f"take_profit (+{pnl_pct * 100:.0f}%)"
-        if pnl_pct < -0.50 and s.time_left > 60:
-            return f"early_stop ({pnl_pct * 100:.0f}%)"
+        # Hold to settlement: no exit spread is crossed and winners collect the
+        # full $1.00/share. Three managed cases, in priority order:
+        # 1) ride a winner, sell near its peak once it gives a little back;
+        if (self.risk.profit_lock and peak_pnl_pct >= self.risk.profit_lock_pct
+                and pnl_pct <= peak_pnl_pct - self.risk.profit_risk_pct):
+            return f"lock_win (peak +{peak_pnl_pct * 100:.0f}%, now {pnl_pct * 100:+.0f}%)"
+        # 2) cut only a CATASTROPHIC adverse move (thesis broken, deeply underwater) —
+        #    never the small negative a fresh fill shows from the bid-ask spread;
+        if pnl_pct <= -self.risk.stop_loss:
+            return f"catastrophic_stop ({pnl_pct * 100:.0f}%)"
+        # 3) otherwise hold; flatten at the buzzer.
         if s.time_left < 5:
             return "flatten (<5s)"
         return None
@@ -487,10 +517,69 @@ class SpikeX20(Strategy):
         return None
 
 
+# --------------------------------------------------------------------------- #
+# STRATEGY I — sol_up  (UP-ONLY, tuned for the highest win rate)
+# --------------------------------------------------------------------------- #
+class SolUp(Strategy):
+    """UP-only strategy built for the HIGHEST win rate.
+
+    Per the user's ask, this NEVER buys the DOWN side — there is no DOWN branch
+    at all, so paper and live only ever take UP positions. It is meant to be run
+    on SOL alone (ASSETS=sol), though nothing here is SOL-specific; the per-asset
+    EWMA sigma already adapts the model to SOL's volatility.
+
+    How it maximises win rate: it only buys UP when the model is *highly
+    confident* UP. Win rate rises monotonically with the conviction floor
+    `P_CONVICTION` — push it up for an even higher hit rate (and fewer, smaller-
+    odds trades), lower it for more frequent trades. We still require a confirmed
+    CEX up-move and a POSITIVE net edge after costs, so we are buying winners that
+    are at least fairly priced rather than blindly overpaying for favourites.
+
+    HONEST CAVEAT (see the project memory): on these ~coin-flip 5-minute markets a
+    high win rate is NOT the same as profit. Buying an 85c favourite that wins 85%
+    of the time still loses money after fees. The net-edge gate keeps each entry
+    from being structurally -EV, but the surest way to a *higher* number on the
+    win-rate line is also the surest way to thinner per-trade profit. This dial is
+    set where win rate is high while each entry still clears costs.
+    """
+
+    name = "sol_up"
+    # Hold to settlement: a winning UP collects the full $1.00/share at resolution
+    # and crosses no exit spread. Only a catastrophic adverse move bails early.
+    risk = RiskParams(stop_loss=0.55, take_profit=1.0, hold_to_expiry=True,
+                      cooldown_secs=8, max_positions=4)
+    sizing = SizingParams(kelly_fraction=0.30, edge_estimate=0.04)
+
+    P_CONVICTION = 0.66    # model must be at least this sure UP wins (the WR dial)
+    NET_EDGE_MIN = 0.015   # still demand a positive edge AFTER costs (not -EV)
+    DELTA_MIN = 0.0008     # a real, confirmed CEX up-move (not book noise)
+    PRICE_LO, PRICE_HI = 0.15, 0.90   # allow favourites (high WR), avoid 0.99 ghosts
+    T_LO, T_HI = 20, 270
+    LIQ_MIN = 120.0
+
+    def entry(self, s: Signal) -> Optional[Entry]:
+        if not (self.T_LO <= s.time_left <= self.T_HI and s.liquidity >= self.LIQ_MIN):
+            return None
+        # UP only — no DOWN branch by design.
+        if (s.p_up >= self.P_CONVICTION and s.oracle_delta >= self.DELTA_MIN
+                and s.net_edge_up >= self.NET_EDGE_MIN
+                and self.PRICE_LO <= s.yes_price <= self.PRICE_HI):
+            return Entry("UP", "up", s.yes_price)
+        return None
+
+    def should_exit(self, pnl_pct, peak_pnl_pct, s):
+        # Hold to settlement; only the catastrophic stop or the buzzer flatten fire.
+        if pnl_pct <= -self.risk.stop_loss:
+            return f"catastrophic_stop ({pnl_pct * 100:.0f}%)"
+        if s.time_left < 5:
+            return "flatten (<5s)"
+        return None
+
+
 _REGISTRY = {
     s.name: s for s in (FourMinuteRule(), OracleLag(), OracleLagPro(),
                         OracleFusion(), OracleQuant(), DipSnipe(),
-                        PennyDip(), SpikeX20())
+                        PennyDip(), SpikeX20(), SolUp())
 }
 
 

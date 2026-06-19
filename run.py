@@ -16,8 +16,6 @@ Usage:
 
 Overrides (work on any command, no need to edit .env):
     --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion|
-               oracle_quant|dip_snipe|penny_dip|spike_x20
-    --bankroll 100      --notional 5      --assets btc,eth,sol,xrp
 Examples:
     python run.py trade --strategy oracle_fusion --bankroll 250
     python run.py sim --strategy four_minute_rule --windows 200 --seed 42
@@ -195,6 +193,36 @@ def cmd_reset(cfg: Config) -> None:
     print(f"        ({state_path})")
 
 
+def cmd_calibrate(cfg: Config, argv) -> None:
+    """Real-outcome calibration harness (READ-ONLY: no keys, no orders).
+
+      python run.py calibrate record  [--minutes N] [--decision-t 180]
+      python run.py calibrate analyze [--strategy ..] [--shares 5]
+                                       [--net-edge X] [--p-conf Y] [--bankroll 50]
+
+    `record` observes live windows and labels each with the REAL Gamma oracle
+    outcome; `analyze` measures calibration, paper self-grading bias, and the
+    strategy's true expectancy + a sweep of the entry thresholds.
+    """
+    from polysage import calibrate
+
+    # argv is the full token list, e.g. ["calibrate", "record", "--minutes", ..].
+    sub = argv[1] if len(argv) > 1 and not argv[1].startswith("-") else "analyze"
+    if sub == "record":
+        minutes = _flag(argv, "--minutes", float, None)
+        decision_t = _flag(argv, "--decision-t", float, 180.0)
+        calibrate.Recorder(cfg.assets, decision_t=decision_t).run(minutes=minutes)
+    elif sub == "analyze":
+        calibrate.analyze(
+            strategy_name=_flag(argv, "--strategy", str, cfg.strategy).lower(),
+            shares=_flag(argv, "--shares", float, 5.0),
+            net_edge_min=_flag(argv, "--net-edge", float, None),
+            p_conf=_flag(argv, "--p-conf", float, None),
+            bankroll=_flag(argv, "--bankroll", float, cfg.paper_bankroll))
+    else:
+        print("usage: python run.py calibrate [record|analyze] ...")
+
+
 def cmd_sim(cfg: Config, argv) -> None:
     from polysage.sim import Simulator
 
@@ -232,7 +260,7 @@ def main() -> int:
     # Pretty, timestamped logs (+ a teed data/logs/<mode>_*.log for the
     # long-running commands). One-shot commands stay terminal-only.
     from polysage.logx import init_logging
-    long_running = command in ("trade", "run", "watch", "sim")
+    long_running = command in ("trade", "run", "watch", "sim", "calibrate")
     log_path = init_logging(mode="live" if cfg.is_live else "paper",
                             to_file=long_running)
     if log_path:
@@ -243,6 +271,8 @@ def main() -> int:
             cmd_reset(cfg)
         elif command == "sim":
             cmd_sim(cfg, args)
+        elif command == "calibrate":
+            cmd_calibrate(cfg, args)
         elif command == "watch":
             cmd_watch(cfg)
         elif command == "balance":

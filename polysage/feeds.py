@@ -29,15 +29,14 @@ from .vol import VolEstimator
 # Spot feed (leading CEX price)
 # --------------------------------------------------------------------------- #
 class SpotFeed:
-    """Latest spot price per asset, from the best source available.
+    """Latest spot price per asset, sourced ONLY from Binance.
 
     Primary  : Binance trade WebSocket (lowest latency — best for LIVE).
-    Fallback : CryptoCompare REST poll (works where Binance is geo-blocked,
-               e.g. HTTP 451 "restricted location"). Higher latency, fine for
-               PAPER / demo. Both write the same dict; the WS naturally wins
-               when it is delivering ticks.
+    Fallback : Binance REST poll (main API host, then Binance's own data mirror).
+               Both write the same dict; the WS naturally wins when it is
+               delivering ticks. No CoinGecko / CryptoCompare — Binance only.
 
-    SPOT_SOURCE env: auto (default) | binance | cryptocompare.
+    SPOT_SOURCE env: auto (default) | binance.
     """
 
     def __init__(self, assets: List[str]):
@@ -45,7 +44,6 @@ class SpotFeed:
         self.spot: Dict[str, float] = {}
         self.last_tick_ts: float = 0.0
         self.source: str = os.getenv("SPOT_SOURCE", "auto").strip().lower()
-        self._cc_key = os.getenv("CRYPTOCOMPARE_API_KEY", "").strip()
         self._symbols = {BINANCE_SYMBOLS[a]: a for a in assets}
         # Live per-asset volatility estimate, fed by every spot tick and read by
         # the signal core so P_up uses each asset's real, current vol.
@@ -73,7 +71,7 @@ class SpotFeed:
 
         streams = "/".join(f"{s}@trade" for s in self._symbols)
         url = f"wss://stream.binance.com:9443/stream?streams={streams}"
-        warned = False
+        last_warn = [0.0]
 
         def on_message(_ws, message):
             try:
@@ -85,35 +83,49 @@ class SpotFeed:
                 print("[binance] parse error:", exc)
 
         def on_error(_ws, err):
-            nonlocal warned
-            if not warned:
-                print("[binance] ws unavailable (geo-block?), using fallback:", err)
-                warned = True
+            # A periodic "ping/pong timed out" is NOT a geo-block — it's the busy
+            # multi-asset @trade stream delaying a pong; run_forever reconnects on
+            # its own and ticks resume. Only surface it when the feed has actually
+            # gone quiet (a real outage), and throttle so reconnect spam stays calm.
+            now = time.time()
+            # Before the first tick last_tick_ts is 0; report "startup" rather than
+            # a nonsensical epoch-sized age.
+            stale = (now - self.last_tick_ts) if self.last_tick_ts else None
+            if (stale is None or stale > 30) and now - last_warn[0] > 30:
+                last_warn[0] = now
+                age = "startup" if stale is None else f"no tick for {stale:.0f}s"
+                print(f"[binance] ws reconnecting ({age}; "
+                      f"Binance REST fallback covers the gap): {err}")
 
+        # Binance pings the client every ~20s and websocket-client auto-pongs, so
+        # the link stays alive on its own; our client ping is just a dead-connection
+        # probe. Keep it lenient (was 20/10, which the high-volume stream tripped)
+        # so a delayed pong can't kill an otherwise-healthy Binance connection.
         while True:
             try:
                 ws = websocket.WebSocketApp(url, on_message=on_message, on_error=on_error)
-                ws.run_forever(ping_interval=20, ping_timeout=10, reconnect=3)
+                ws.run_forever(ping_interval=30, ping_timeout=20, reconnect=3)
             except Exception:
                 pass
             time.sleep(5)
 
-    # -- REST poll (reliable fallback; works where the WS is geo-blocked) -- #
-    _COINGECKO_IDS = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana",
-                      "xrp": "ripple", "doge": "dogecoin", "bnb": "binancecoin"}
+    # -- REST poll (Binance-only; the fallback when the trade WS hiccups) -- #
+    # Binance is the ONLY spot source (no CoinGecko / CryptoCompare). For
+    # resilience against a transient DNS/network blip on the main host we fall
+    # back to Binance's OWN public market-data mirror (data-api.binance.vision),
+    # so the price always comes from Binance — never another exchange/aggregator.
+    _BINANCE_HOSTS = ("https://api.binance.com", "https://data-api.binance.vision")
 
     def _rest_poll(self) -> None:
-        """Poll spot via REST, trying several public providers until one answers.
+        """Poll Binance spot via REST until it answers; retry on a blip.
 
-        Binance's trade WS is geo-blocked in some regions and CryptoCompare now
-        401s without a valid key — either of which silently starves the feed and
-        stops the bot trading. This loop guarantees a working price source by
-        falling through Binance REST -> CoinGecko -> CryptoCompare(key).
+        Binance's trade WS is the low-latency primary; this loop is the reliable
+        Binance baseline that always runs. It tries the main API host first and
+        the Binance data mirror second, then backs off and retries — it never
+        leaves Binance.
         """
-        providers = [("binance-rest", self._fetch_binance_rest),
-                     ("coingecko", self._fetch_coingecko)]
-        if self._cc_key:
-            providers.append(("cryptocompare", self._fetch_cryptocompare))
+        providers = [(f"binance-rest ({h})", lambda h=h: self._fetch_binance_rest(h))
+                     for h in self._BINANCE_HOSTS]
         active = ""
         while True:
             got = False
@@ -132,33 +144,16 @@ class SpotFeed:
                     break
             time.sleep(2 if got else 6)
 
-    def _fetch_binance_rest(self) -> Dict[str, float]:
+    def _fetch_binance_rest(self, host: str = "https://api.binance.com") -> Dict[str, float]:
         rev = {BINANCE_SYMBOLS[a].upper(): a for a in self.assets if a in BINANCE_SYMBOLS}
-        r = requests.get("https://api.binance.com/api/v3/ticker/price",
-                         params={"symbols": json.dumps(list(rev))}, timeout=8)
+        # Binance rejects whitespace in the `symbols` JSON (HTTP 400, code -1100),
+        # so emit compact JSON with no space after the comma.
+        r = requests.get(f"{host}/api/v3/ticker/price",
+                         params={"symbols": json.dumps(list(rev), separators=(",", ":"))},
+                         timeout=8)
         r.raise_for_status()
         return {rev[row["symbol"]]: float(row["price"])
                 for row in r.json() if row.get("symbol") in rev}
-
-    def _fetch_coingecko(self) -> Dict[str, float]:
-        want = {a: self._COINGECKO_IDS[a] for a in self.assets if a in self._COINGECKO_IDS}
-        r = requests.get("https://api.coingecko.com/api/v3/simple/price",
-                         params={"ids": ",".join(want.values()), "vs_currencies": "usd"},
-                         timeout=8)
-        r.raise_for_status()
-        data = r.json()
-        return {a: float(data[cid]["usd"]) for a, cid in want.items()
-                if data.get(cid, {}).get("usd")}
-
-    def _fetch_cryptocompare(self) -> Dict[str, float]:
-        headers = {"authorization": f"Apikey {self._cc_key}"} if self._cc_key else {}
-        r = requests.get("https://min-api.cryptocompare.com/data/pricemulti",
-                         params={"fsyms": ",".join(a.upper() for a in self.assets),
-                                 "tsyms": "USD"}, headers=headers, timeout=8)
-        r.raise_for_status()
-        data = r.json()
-        return {a: float(data[a.upper()]["USD"]) for a in self.assets
-                if data.get(a.upper(), {}).get("USD")}
 
 
 # Backwards-compatible alias.
