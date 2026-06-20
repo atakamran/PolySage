@@ -1,5 +1,7 @@
 # Secrets — never commit your real keys
 .env
+# Personal session notes — contain wallet addresses / balances, keep private
+WAKEUP.md
 # Screenshots / exports that contain a private key, API secret, or seed phrase.
 polymarket gmail/
 *private*key*
