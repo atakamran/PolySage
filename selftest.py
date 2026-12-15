@@ -115,7 +115,8 @@ assert fill.price >= 0.50 and fill.slippage_usd >= 0.0
 ledger = Ledger(starting_cash=100.0)
 ex = Executor("paper", cost_model=CostModel(), realistic=True)
 pos = ex.open(slug="btc-updown-5m-123", asset="btc", side=entry.side,
-              token_id="tok_up", sized=sized, liquidity=500.0)
+              token_id="tok_up", sized=sized, liquidity=500.0,
+              asks=[(sized.price, sized.shares)])
 ledger.on_open(pos.usd)
 # Settle as a WIN: each share pays $1.00.
 res = ex.close(pos, 1.0, "resolved-win", liquidity=500.0, settlement=True)

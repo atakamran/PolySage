@@ -340,36 +340,10 @@ def refresh_book(market: Market) -> None:
 
 
 def fetch_resolution(slug: str) -> Optional[str]:
-    """Look up the REAL Polymarket outcome of a (now-ended) window by slug.
-
-    Returns "UP", "DOWN", or None if it has not resolved yet. We read the
-    market's `outcomePrices` and treat ~[1,0]/[0,1] as decided. NOTE: for these
-    5-minute crypto markets UMA resolution often lags well beyond a useful wait
-    (outcomePrices can sit near the last trade for minutes), so this is used as
-    the *preferred, authoritative-when-available* source while the bot settles in
-    practice on the close-price outcome captured at t_end. Authoritative if a
-    long-running bot revisits, or when Polymarket posts faster.
-    """
+    """Require final market status and exact payout, in named outcome order."""
+    from .paper import market, winner_of
     try:
-        resp = requests.get(f"{GAMMA_HOST}/events", params={"slug": slug}, timeout=8)
-        resp.raise_for_status()
-        events = resp.json()
-    except Exception:
+        m, mapping = market(slug)
+        return winner_of(m, mapping)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         return None
-    for ev in events:
-        if ev.get("slug") != slug:
-            continue
-        markets = ev.get("markets") or []
-        if not markets:
-            return None
-        try:
-            prices = json.loads(markets[0].get("outcomePrices") or "[]")
-            up = float(prices[0])
-        except (ValueError, IndexError, TypeError):
-            return None
-        if up >= 0.99:
-            return "UP"
-        if up <= 0.01:
-            return "DOWN"
-        return None  # not decisively resolved yet
-    return None

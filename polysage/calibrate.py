@@ -263,8 +263,7 @@ def analyze(strategy_name: str = "oracle_fusion", shares: float = 5.0,
         print(f"\n[1] PAPER SELF-GRADING BIAS")
         print(f"    spot-close label matched the REAL oracle in {agree}/{len(both)} "
               f"= {pct:.0f}% of windows.")
-        print(f"    -> ~{100 - pct:.0f}% of paper outcomes are self-graded noise; "
-              f"expect LIVE win rate below paper by roughly that gap.")
+        print("    Label disagreement cannot predict a live win rate.")
 
     # 2) CALIBRATION - model P(UP) vs realized UP rate, in probability buckets.
     print(f"\n[2] MODEL CALIBRATION  (is P_up honest?)")

@@ -77,6 +77,8 @@ class ExitResult:
 class Executor:
     def __init__(self, mode: str, client=None, cost_model: Optional[CostModel] = None,
                  realistic: bool = True, signature_type: int = 0, v2: bool = False):
+        if mode != "paper":
+            raise RuntimeError("Live execution disabled pending fill reconciliation")
         self.mode = mode
         self.client = client  # ClobClient (v1 or v2) in live mode, else None
         self.cost = cost_model or CostModel()
@@ -100,6 +102,8 @@ class Executor:
              asks: Optional[List[Tuple[float, float]]] = None) -> Optional[Position]:
         if self.mode == "paper":
             if self.realistic:
+                if not asks:
+                    return None
                 fill = buy_fill(quoted_ask=sized.price, shares=sized.shares,
                                 liquidity=liquidity, model=self.cost, asks=asks)
             else:
@@ -141,6 +145,8 @@ class Executor:
             else:
                 fill = sell_fill(quoted_bid=exit_price, shares=pos.shares,
                                  liquidity=liquidity, model=self.cost, bids=bids)
+            if fill.shares < pos.shares:
+                return ExitResult(pos.last_mark, 0, 0, 0, 0, closed=False)
             proceeds = fill.notional - fill.fee_usd
             realized = proceeds - pos.usd
             print(f"[PAPER] EXIT {pos.side} {pos.slug} @ {fill.price:.3f} "
@@ -274,22 +280,14 @@ class Executor:
 
     @staticmethod
     def _filled_shares(resp, requested: float) -> float:
-        """Best-effort parse of how many shares a FAK response actually filled."""
-        if not isinstance(resp, dict):
-            return requested  # can't tell; assume full (paper/live both log resp)
-        status = str(resp.get("status", "")).lower()
-        if status in ("unmatched", "rejected", "cancelled", "canceled"):
-            return 0.0
-        for key in ("size_matched", "sizeMatched", "matched_amount", "makingAmount"):
-            if key in resp and resp[key] is not None:
-                try:
-                    return float(resp[key])
-                except (TypeError, ValueError):
-                    pass
-        # `success: true` with no size field -> assume the FAK took the full size.
-        if resp.get("success") is True or resp.get("orderID") or resp.get("orderId"):
-            return requested
-        return requested
+        """Only an explicit matched share count is evidence of quantity."""
+        if isinstance(resp, dict) and resp.get("status") == "matched":
+            for key in ("size_matched", "sizeMatched"):
+                if key in resp:
+                    size = float(resp[key])
+                    if 0 <= size <= requested:
+                        return size
+        raise RuntimeError("Unknown fill quantity, reconcile before retrying")
 
     def _close_live(self, pos: Position, exit_price: float) -> bool:
         """Try to flatten via opposing-side FAK. Returns True if it actually sold,

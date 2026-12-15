@@ -25,13 +25,6 @@ from .signals import compute_signal
 from .sizing import MIN_ORDER_USD, size_order, tiered_notional
 from .strategies import get_strategy
 
-# Brief window to catch a fast on-chain resolution before settling on the
-# captured close price. Kept short because these 5-min markets' UMA resolution
-# typically lags far beyond any useful wait; the close-price outcome (captured
-# AT t_end) is accurate regardless, so we don't stall the position.
-RESOLUTION_GRACE = 20.0
-
-
 class Bot:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -39,8 +32,7 @@ class Bot:
         self.feed = BinanceFeed(cfg.assets)
         self.markets: Dict[str, Market] = {}
         self.positions: Dict[str, Position] = {}
-        # When we first saw a held window pass its end, to bound the wait for the
-        # real on-chain resolution before falling back to a spot-derived outcome.
+        # Last official outcome poll per pending position.
         self._await_resolution: Dict[str, float] = {}
         self._data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
         self._state_path = os.path.join(self._data_dir, "paper_account.json")
@@ -465,7 +457,8 @@ class Bot:
         # edge that frictions will eat. Fall back to the strategy's edge_estimate
         # when the model edge is thin but a pure-delta rule fired.
         edge = s.net_edge_up if entry.side == "UP" else s.net_edge_no
-        edge = max(edge, self.strategy.sizing.edge_estimate)
+        if edge <= 0:
+            return
 
         # Position sizing — IDENTICAL logic for paper and live; only the source
         # of "equity" and "free cash" differs:
@@ -547,37 +540,17 @@ class Bot:
         if pos is None:
             return
 
-        # Settlement: once the window has ended, decide the outcome the way the
-        # market actually does — the CLOSE price vs the price-to-beat. We capture
-        # the spot at the instant the window closes (the first tick at/after
-        # t_end) so the outcome uses the *close* price, not a later one. We also
-        # opportunistically check the REAL Polymarket on-chain resolution via the
-        # Gamma API and prefer it when it's posted (it's authoritative but, for
-        # these 5-min markets, usually lags far beyond a useful wait — so the
-        # close-price outcome is what settles in practice).
+        # Expiry alone never establishes a payout.
         if time.time() >= market.t_end:
-            st = self._await_resolution.get(slug)
-            if st is None:
-                st = {"t": time.time(), "close_spot": self.feed.spot.get(market.asset)}
-                self._await_resolution[slug] = st
-
+            now = time.time()
+            if now - self._await_resolution.get(slug, 0) < 10:
+                return
+            self._await_resolution[slug] = now
             outcome = fetch_resolution(slug)
-            if outcome is not None:
-                won = (outcome == pos.side)
-                src = "resolved"
-            elif time.time() - st["t"] < RESOLUTION_GRACE:
-                return  # brief check for a fast on-chain resolution, then settle
-            else:
-                close_spot = st["close_spot"]
-                if close_spot is None:
-                    close_spot = self.feed.spot.get(market.asset)
-                if close_spot is not None:
-                    won = ((close_spot > market.ptb) if pos.side == "UP"
-                           else (close_spot < market.ptb))
-                else:  # no spot at all — last resort, use the final book mark
-                    last = market.yes_price if pos.side == "UP" else market.no_price
-                    won = last >= 0.5
-                src = "spot-close"
+            if outcome is None:
+                return
+            won = outcome == pos.side
+            src = "resolved"
             self._await_resolution.pop(slug, None)
             self._exit(slug, pos, market, 1.0 if won else 0.0,
                        f"{'win' if won else 'loss'}-{src}", settlement=True)

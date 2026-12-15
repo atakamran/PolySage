@@ -1,3 +1,42 @@
+# PolySage V2 paper research
+
+Use Python 3.11+ in the repository root. The paper CLI uses only public GET
+requests and the standard library. It ignores .env and disables live execution.
+
+    python run.py paper --once
+    python run.py paper
+    python run.py paper --status
+    python run.py paper --history
+    python -m unittest test_paper
+
+The default, trade and run commands share data/paper_v2/account.db, initialized
+once with $100 virtual cash. Preserve the directory. Missing DB inside it halts
+the runner. Ctrl+C stops it. Keep legacy balances and simulations separate.
+
+Experimental BTC 5m filter follows the favorite at 65–85 cents with strong
+bid depth and 30–90 seconds remaining. Both books required. Recheck depth
+after a modeled 500 ms delay. Five shares, one position, $5 daily loss and
+$10 drawdown limits including proposed exposure. See the BTC 5m fee rate
+at https://docs.polymarket.com/trading/fees. Official binary payouts only.
+Pending exposure is carried at cost. Reserved cash stays zero for synchronous
+all-or-none virtual fills. REST snapshots cannot prove execution or live P&L.
+
+Public requests identify themselves as PolySage and request JSON. Each request
+uses a 15-second socket timeout and retries a connection/TLS failure once after
+one second. HTTP errors (including 403), certificate validation failures and
+invalid JSON are not retried within the request. TLS verification stays enabled.
+`NO TRADE market data ...` identifies the failing host and endpoint: a persistent
+403 means public API access is still denied; a timeout means the connection did
+not complete. Check local network/proxy connectivity for persistent failures.
+The loop skips failed cycles and keeps the same account; delayed or stale books
+still fail the existing freshness checks. Restart the runner to load code changes:
+
+    python run.py paper
+
+## Superseded V1 reference
+
+<details><summary>Archived instructions and unverified legacy results</summary>
+
 # PolySage — Polymarket 5-Minute Crypto Bot (+ honest edge-measurement harness)
 
 A standalone **Python** research bot for Polymarket's 5-minute crypto **Up/Down**
@@ -365,3 +404,5 @@ Install: `pip install -r requirements.txt`. `py-clob-client` is only needed for
 warranty and no representation of profitability. See the LICENSE file.
 
 Contributions welcome — open an issue or PR.
+
+</details>

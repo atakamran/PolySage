@@ -1,32 +1,24 @@
 #!/usr/bin/env python3
-"""PolySage Python bot — entrypoint.
-
-Usage:
-    python run.py sim       # SIMULATION: watch the $100 paper bot on synthetic
-                            #   markets (no network/keys). Best first run.
-    python run.py watch     # print live signals from REAL data, place NO trades
-    python run.py trade     # run the active strategy (paper or live per MODE)
-    python run.py reset     # reset the saved paper account to the bankroll
-
-  Live connection (need POLY_PRIVATE_KEY + POLY_FUNDER in .env):
-    python run.py auth      # derive + cache L2 API creds from your key, verify
-    python run.py auth --refresh   # force re-derive / rotate the cached L2 creds
-    python run.py approve   # set the USDC allowance so live orders can fill
-    python run.py balance   # READ-ONLY: print your live on-chain USDC balance
-
-Overrides (work on any command, no need to edit .env):
-    --strategy four_minute_rule|oracle_lag|oracle_lag_pro|oracle_fusion|
-Examples:
-    python run.py trade --strategy oracle_fusion --bankroll 250
-    python run.py sim --strategy four_minute_rule --windows 200 --seed 42
-
-Configuration comes from the environment / a local .env file (see .env.example).
-The safe path is:  watch  ->  trade with MODE=paper  ->  trade with MODE=live.
+"""PolySage. Run python run.py paper [--status | --history | --once].
+The default and trade/run aliases use a persistent virtual $100 account.
+Legacy sim, watch and calibrate commands are diagnostics only.
 """
 from __future__ import annotations
 
 import sys
 import time
+
+# Route before legacy imports so paper never loads wallet settings or SDKs.
+if __name__ == "__main__":
+    command = sys.argv[1] if len(sys.argv) > 1 else "paper"
+    if command in ("paper", "trade", "run") or command.startswith("-"):
+        from polysage.paper import main as paper_main
+        try:
+            sys.exit(paper_main(sys.argv[1:] if command.startswith("-") else sys.argv[2:]))
+        except KeyboardInterrupt:
+            sys.exit(0)
+    if command not in ("watch", "calibrate", "sim"):
+        sys.exit("Disabled in paper research build. Use python run.py paper --status.")
 
 from polysage.bot import Bot
 from polysage.config import VALID_STRATEGIES, Config
@@ -282,7 +274,7 @@ def main() -> int:
         elif command == "approve":
             cmd_approve(cfg)
         elif command in ("trade", "run"):
-            cmd_trade(cfg)
+            raise RuntimeError("Use the paper CLI")
         else:
             print(__doc__)
             return 1
