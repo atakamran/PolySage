@@ -120,8 +120,26 @@ class PaperTests(unittest.TestCase):
 
     def test_stale_depth(self):
         with patch.object(p, "get", return_value=dict(timestamp="1", asset_id="1")):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "Book is stale"):
                 p.book("1")
+
+    def test_clock_skew_identifies_cause(self):
+        with patch.object(p, "get", return_value=dict(timestamp="100950", asset_id="1")), \
+                patch.object(p.time, "time", return_value=100):
+            with self.assertRaisesRegex(ValueError, r"0\.950s ahead of local clock.*synchronize"):
+                p.book("1")
+
+    def test_wrong_token_identifies_cause(self):
+        with patch.object(p, "get", return_value=dict(timestamp="100000", asset_id="2")), \
+                patch.object(p.time, "time", return_value=100):
+            with self.assertRaisesRegex(ValueError, "Book token mismatch"):
+                p.book("1")
+
+    def test_prearrival_book_identifies_cause(self):
+        with patch.object(p, "get", return_value=dict(timestamp="100000", asset_id="1")), \
+                patch.object(p.time, "time", return_value=100.5):
+            with self.assertRaisesRegex(ValueError, "Book predates simulated order arrival"):
+                p.book("1", after=100.1)
 
     def test_network_failure_preserves_account(self):
         with patch.object(p, "urlopen", side_effect=URLError(TimeoutError("handshake timed out"))), \
@@ -135,7 +153,7 @@ class PaperTests(unittest.TestCase):
         payload = (b'{"timestamp": "1000", "asset_id": "1"}')
         with patch.object(p, "urlopen", side_effect=[TimeoutError(), io.BytesIO(payload)]), \
                 patch.object(p.time, "sleep"), patch.object(p.time, "time", return_value=100):
-            with self.assertRaisesRegex(ValueError, "Stale or mismatched book"):
+            with self.assertRaisesRegex(ValueError, "Book is stale"):
                 p.book("1")
 
     def test_public_only_and_arrival(self):

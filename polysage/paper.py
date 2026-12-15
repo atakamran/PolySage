@@ -120,8 +120,17 @@ def market(slug):
 def book(token, after=0):
     b = get("https://clob.polymarket.com/book?token_id=" + token)
     ts = int(b["timestamp"]) / 1000
-    if str(b["asset_id"]) != token or ts < after or not 0 <= time.time()-ts <= 2:
-        raise ValueError("Stale or mismatched book")
+    if str(b["asset_id"]) != token:
+        raise ValueError("Book token mismatch; refusing another outcome's quotes")
+    age = time.time() - ts
+    if age < 0:
+        raise ValueError(f"Book timestamp is {-age:.3f}s ahead of local clock; "
+                         "synchronize system time before paper trading")
+    if age > 2:
+        raise ValueError(f"Book is stale (age={age:.3f}s, maximum=2s); "
+                         "check connection latency and system clock")
+    if ts < after:
+        raise ValueError("Book predates simulated order arrival; waiting for a new snapshot")
     tick = D(str(b["tick_size"]))
     if not 0 < tick < 1 or not 0 < D(str(b["min_order_size"])) <= 5:
         raise ValueError("Invalid tick or minimum")

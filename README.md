@@ -33,6 +33,17 @@ still fail the existing freshness checks. Restart the runner to load code change
 
     python run.py paper
 
+If the error says the book timestamp is ahead of the local clock, synchronize
+Windows time. A stopped Windows Time service requires an Administrator
+PowerShell to run:
+
+    Start-Service W32Time
+    w32tm /resync /rediscover
+
+Then restart the runner. Token mismatches, snapshots older than two seconds,
+and snapshots from before simulated order arrival have separate error messages;
+these checks remain enforced.
+
 ## Superseded V1 reference
 
 <details><summary>Archived instructions and unverified legacy results</summary>
