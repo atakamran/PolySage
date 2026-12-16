@@ -9,6 +9,52 @@ from unittest.mock import patch
 from polysage import paper as p
 
 
+class RecoveryTests(unittest.TestCase):
+    def test_server_clock_bounds(self):
+        clock = p.MarketClock()
+        with patch.object(p.time, "monotonic", side_effect=[10, 10.1, 10.4, 10.5, 10.6]), \
+                patch.object(p.time, "sleep"), patch.object(p, "get", return_value=1800000000):
+            clock.sync()
+            self.assertAlmostEqual(clock.now(), 1800000001.2, places=5)
+
+    def test_fresh_pair_required_after_skew(self):
+        with patch.object(p, "clock", p.MarketClock()), \
+                patch.object(p.MarketClock, "sync") as sync, \
+                patch.object(p, "observe", side_effect=[p.BookTimingError("ahead"), "fresh"]) as observe:
+            self.assertEqual(p.snapshot(), "fresh")
+            sync.assert_called_once()
+            self.assertEqual(observe.call_count, 2)
+
+    def test_persistent_staleness_blocks(self):
+        with patch.object(p, "clock", p.MarketClock()), \
+                patch.object(p.MarketClock, "sync"), \
+                patch.object(p, "observe", side_effect=p.BookTimingError("stale")) as observe:
+            with self.assertRaises(p.BookTimingError):
+                p.snapshot()
+            self.assertEqual(observe.call_count, 2)
+
+    def test_wrong_asset_never_retried(self):
+        with patch.object(p, "observe", side_effect=ValueError("token mismatch")) as observe:
+            with self.assertRaisesRegex(ValueError, "token mismatch"):
+                p.snapshot()
+            observe.assert_called_once()
+
+    def test_probe_does_not_open_account(self):
+        with patch.object(p, "account") as account, patch("builtins.print"), \
+                patch.object(p, "snapshot", return_value=("slug", {}, 1800000300, .05, {})):
+            self.assertEqual(p.main(["--probe"]), 0)
+            account.assert_not_called()
+
+    def test_outcome_context_preserves_timing_recovery(self):
+        market = dict(endDate="2027-01-15T08:05:00Z", closed=False,
+                      acceptingOrders=True, feesEnabled=True)
+        with patch.object(p.clock, "now", return_value=1800000240), \
+                patch.object(p, "market", return_value=(market, {"UP": "1", "DOWN": "2"})), \
+                patch.object(p, "book", side_effect=p.BookTimingError("stale")):
+            with self.assertRaisesRegex(p.BookTimingError, "UP book: stale"):
+                p.observe()
+
+
 class PublicHttpTests(unittest.TestCase):
     url = "https://clob.polymarket.com/book?token_id=123"
 
@@ -174,7 +220,8 @@ class PaperTests(unittest.TestCase):
                         bids=[dict(price=".79" if up else ".20", size="25")])
         with patch.object(p, "get", side_effect=fetch), patch.object(p.time, "time", return_value=now) as clock, patch.object(p.time, "sleep") as sleep:
             sleep.side_effect = lambda delay: setattr(clock, "return_value", now+delay)
-            p.cycle(self.db)
+            message = p.cycle(self.db)
+        self.assertIn("PAPER BUY", message)
         self.assertEqual(p.summary(self.db)["unsettled_cost"], 4.04)
         self.assertFalse(any(k.startswith("py_clob_client") for k in sys.modules))
 
@@ -187,5 +234,57 @@ class PaperTests(unittest.TestCase):
     def test_insufficient_depth(self):
         with patch.object(p, "get", return_value=dict(timestamp=int(p.time.time()*1000),
                 asset_id="1", tick_size=".01", min_order_size="5", asks=[], bids=[])):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "Empty asks depth"):
                 p.book("1")
+
+    def test_invalid_depth_explains_failure(self):
+        for row, reason in [({"price": ".805", "size": "10"}, "off tick"),
+                            ({"price": ".80", "size": "0"}, "nonpositive size"),
+                            ({"price": "1", "size": "10"}, "outside.*0.*1"),
+                            ({"price": "NaN", "size": "10"}, "non-finite")]:
+            payload = dict(timestamp="100000", asset_id="1", tick_size=".01", min_order_size="5",
+                           asks=[row], bids=[dict(price=".79", size="25")])
+            with self.subTest(row=row), patch.object(p, "get", return_value=payload), \
+                    patch.object(p.clock, "now", return_value=100):
+                with self.assertRaisesRegex(ValueError, "Invalid asks depth.*"+reason):
+                    p.book("1")
+
+    def observation(self, remaining=60, ask=".80", size="10", support="25"):
+        now = 1800000240
+        quotes = {"UP": dict(ts=now, ask=p.D(ask), bid=p.D(ask)-p.D(".01"),
+                              size=p.D(size), support=p.D(support)),
+                  "DOWN": dict(ts=now, ask=1-p.D(ask)+p.D(".01"), bid=1-p.D(ask),
+                                size=p.D("10"), support=p.D("25"))}
+        return now, ("slug", {"UP": "1", "DOWN": "2"}, now+remaining, p.D(".05"), quotes)
+
+    def test_wait_explains_entry_window_and_keeps_cash(self):
+        now, observation = self.observation(remaining=180)
+        with patch.object(p, "snapshot", return_value=observation), patch.object(p.clock, "now", return_value=now):
+            message = p.cycle(self.db)
+        self.assertRegex(message, r"WAIT.*180.*30.*90")
+        self.assertEqual(p.summary(self.db)["cash"], 100)
+
+    def test_wait_explains_price_and_depth_filters(self):
+        for params, reason in [({"ask": ".99"}, "price"), ({"support": "15"}, "bid depth"),
+                               ({"size": "5"}, "ask depth")]:
+            now, observation = self.observation(**params)
+            with self.subTest(params=params), patch.object(p, "snapshot", return_value=observation), \
+                    patch.object(p.clock, "now", return_value=now):
+                self.assertIn(reason, p.cycle(self.db))
+        self.assertEqual(p.summary(self.db)["cash"], 100)
+
+    def test_loop_prints_decision_without_repeating_unchanged_balance(self):
+        with patch.object(p, "cycle", side_effect=["WAIT entry window", KeyboardInterrupt]), \
+                patch.object(p.time, "sleep"), patch("builtins.print") as output:
+            with self.assertRaises(KeyboardInterrupt):
+                p.run_loop(self.db, once=False)
+        self.assertEqual(output.call_count, 1)
+        self.assertEqual(output.call_args.args[0], "WAIT entry window")
+
+    def test_pending_official_resolution_is_visible(self):
+        self.buy()
+        with self.db:
+            self.db.execute("update orders set expiry=0")
+        with patch.object(p, "resolve"):
+            self.assertIn("pending official resolution", p.cycle(self.db))
+        self.assertEqual(p.summary(self.db)["cash"], 95.96)

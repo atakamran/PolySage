@@ -4,6 +4,7 @@ Use Python 3.11+ in the repository root. The paper CLI uses only public GET
 requests and the standard library. It ignores .env and disables live execution.
 
     python run.py paper --once
+    python run.py paper --probe
     python run.py paper
     python run.py paper --status
     python run.py paper --history
@@ -33,7 +34,12 @@ still fail the existing freshness checks. Restart the runner to load code change
 
     python run.py paper
 
-If the error says the book timestamp is ahead of the local clock, synchronize
+Use --probe to fetch both books without opening the account. The runner fetches
+both outcomes concurrently. On a timing failure it samples the public CLOB
+clock, discards the original quotes and requests a fresh pair. It still rejects
+stale data and wrong tokens. Restart older processes to load this change.
+
+If the error still says the book timestamp is ahead of the local clock, synchronize
 Windows time. A stopped Windows Time service requires an Administrator
 PowerShell to run:
 
@@ -43,6 +49,14 @@ PowerShell to run:
 Then restart the runner. Token mismatches, snapshots older than two seconds,
 and snapshots from before simulated order arrival have separate error messages;
 these checks remain enforced.
+
+During a run, `WAIT` explains which entry conditions are unmet, `HOLD` shows
+an open position, and `PAPER BUY` / `SETTLED` report simulated account activity.
+The account JSON prints at startup and when its values change. `NO TRADE`
+identifies data failures separately, including the outcome and whether depth
+is empty or contains an invalid price, tick, or size. Empty books cannot fill.
+An unchanged $100 balance means no simulated order has filled; it does not
+indicate that the feed is idle. The experimental filter can skip whole markets.
 
 ## Superseded V1 reference
 
