@@ -190,7 +190,7 @@ class PaperTests(unittest.TestCase):
     def test_network_failure_preserves_account(self):
         with patch.object(p, "urlopen", side_effect=URLError(TimeoutError("handshake timed out"))), \
                 patch.object(p.time, "sleep"), patch("builtins.print") as output:
-            self.assertEqual(p.run_loop(self.db, once=True), 2)
+            self.assertEqual(p.run_loop(self.db, once=True, strategy='momentum'), 2)
         self.assertEqual(p.summary(self.db)["cash"], 100)
         self.assertEqual(self.db.execute("select count(*) from orders").fetchone()[0], 0)
         self.assertIn("gamma-api.polymarket.com/events/slug/", str(output.call_args))

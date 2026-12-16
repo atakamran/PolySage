@@ -12,12 +12,14 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from .fusion import Fusion, choose as fusion_choice
 
 ROOT = Path(__file__).resolve().parents[1] / "data" / "paper_v2"
 UNIT = 1000000
 START = 100 * UNIT
 D = Decimal
 ASSETS = ("btc", "eth", "sol", "xrp")
+fusion_engine = Fusion()
 
 
 class BookTimingError(ValueError):
@@ -265,12 +267,14 @@ def winner_of(m, mapping):
     if m["closed"] is not True:
         return
     prices = [D(str(p)) for p in array(m["outcomePrices"])]
-    if sorted(prices) != [0, 1] or m.get("umaResolutionStatus") != "resolved":
+    official = (m.get("umaResolutionStatus") == "resolved"
+                or m.get("resolutionStatus") == "resolved" and m.get("resolutionMechanism") == "oracle")
+    if sorted(prices) != [0, 1] or not official:
         return
     return list(mapping)[prices.index(1)]
 
 
-def observe(asset="btc"):
+def observe(asset="btc", *, prediction=None):
     if asset not in ASSETS:
         raise ValueError("Unsupported asset")
     start = int(clock.now()//300)*300
@@ -287,7 +291,10 @@ def observe(asset="btc"):
     if (m["feesEnabled"] is not True or rate != expected_rate
             or schedule["exponent"] != 1):
         raise ValueError(f"Unsupported {asset.upper()} fee schedule")
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3 if prediction else 2) as pool:
+        # Metadata requests must finish before these observations start, or the
+        # predictor can already be stale when the corresponding books arrive.
+        model = pool.submit(prediction) if prediction else None
         pending = {side: pool.submit(book, token) for side, token in tokens.items()}
         quotes = {}
         for side, future in pending.items():
@@ -299,31 +306,36 @@ def observe(asset="btc"):
                 raise NoLiquidityError(f"{side} book: {error}") from error
             except ValueError as error:
                 raise ValueError(f"{side} book: {error}") from error
+        info = model.result() if model else None
     now = clock.now()
     if any(now-q["ts"] > 2 for q in quotes.values()):
         raise BookTimingError("First book expired while waiting for the other outcome")
     if now >= end:
         raise BookTimingError("Market expired during snapshot")
-    return slug, tokens, end, rate, quotes
+    result = slug, tokens, end, rate, quotes
+    return (*result, info) if prediction else result
 
 
-def snapshot(asset="btc"):
+def snapshot(asset="btc", *, prediction=None):
     if time.monotonic() < clock.retry_after:
         raise BookTimingError("Exchange clock calibration cooling down; retry shortly")
     if clock.synced is not None and time.monotonic()-clock.synced >= 60:
         clock.sync()
+    acquire = lambda: observe(asset, prediction=prediction) if prediction else observe(asset)
     try:
-        return observe(asset)
+        return acquire()
     except BookTimingError:
         # Discard both quotes. Never reuse a rejected book after clock recovery.
         if clock.synced is None or time.monotonic()-clock.synced >= 15:
             clock.sync()
         else:
             time.sleep(.2)
-        return observe(asset)
+        return acquire()
 
 
-def cycle(db, asset="btc"):
+def cycle(db, asset="btc", strategy="momentum"):
+    if strategy not in ("oracle_fusion", "momentum"):
+        raise ValueError("Unsupported paper strategy")
     held = db.execute("select slug,side,token,expiry from orders where paid is null").fetchone()
     held_asset = held[0].split("-", 1)[0] if held else None
     if held and (held_asset == asset or held_asset not in ASSETS and asset == "btc"):
@@ -334,39 +346,59 @@ def cycle(db, asset="btc"):
                 return f"SETTLED {held[0]}: official outcome; virtual payout ${paid/UNIT:.2f}"
             return f"WAIT {held[0]}: expired position pending official resolution"
         return f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry"
-    slug, tokens, end, rate, quotes = snapshot(asset)
+    info = None
+    if strategy == "oracle_fusion":
+        if clock.synced is None:
+            clock.sync()
+        calibration = clock.synced
+        # Warm immutable window metadata before acquiring fast-changing data.
+        fusion_engine.reference(asset, int(clock.now()//300)*300, get)
+        slug, tokens, end, rate, quotes, info = snapshot(asset, prediction=lambda:
+            fusion_engine.prepare(asset, clock.now, get, clock.uncertainty))
+        if clock.synced != calibration:
+            # Include clock recovery during any repeated book acquisition: a
+            # changed clock invalidates the prediction's closed-candle cutoff.
+            return f"WAIT {slug}: clock changed during predictor warmup; acquiring a new observation next cycle"
+    else:
+        slug, tokens, end, rate, quotes = snapshot(asset)
     now = clock.now()
     with db:
-        record(db, slug, "snapshot", quotes=quotes)
+        record(db, slug, "snapshot", quotes=quotes, strategy=strategy)
     if any(now-q["ts"] > 2 for q in quotes.values()):
         return f"SKIP {slug}: books became stale before decision"
     if sum(q["ask"] for q in quotes.values()) < 1 or sum(q["bid"] for q in quotes.values()) > 1:
         return f"SKIP {slug}: UP/DOWN quotes inconsistent across snapshots"
-    # Experimental momentum filter. No validated edge implied.
-    side = max(quotes, key=lambda k: quotes[k]["bid"])
-    q = quotes[side]
-    context = f"{slug}: {end-now:.0f}s left; {side} ask={q['ask']}"
-    reasons = []
-    if held:
-        reasons.append(f"shared account exposure already held by {held_asset.upper()}")
-    if not 30 <= end-now <= 90:
-        reasons.append("entry window requires 30-90s remaining")
-    if not D(".65") <= q["ask"] <= D(".85"):
-        reasons.append("price must be 0.65-0.85")
-    if q["support"] < 2*q["size"]:
-        reasons.append(f"bid depth {q['support']} < 2 x ask depth {q['size']}")
-    if q["size"] < 10:
-        reasons.append(f"ask depth {q['size']} < 10 shares")
-    if reasons:
-        return f"WAIT {context}; " + "; ".join(reasons)
+    minimum_price, minimum_depth = D(".65"), 10
+    if info is not None:
+        if info['slug'] != slug:
+            return f"WAIT {slug}: reference window changed during prediction"
+        with db:
+            record(db, slug, "prediction", prediction=info)
+        side, reasons = fusion_choice(info, quotes, end=end, now=now, rate=rate)
+        details = (f"{slug}: {end-now:.0f}s left; fusion P(up)={info['p_up']:.3f} "
+                   f"[uncalibrated proxy]; PTB={info['reference']:.6f}")
+        if held:
+            reasons.append(f"shared account exposure already held by {held_asset.upper()}")
+        if reasons or side is None:
+            return f"WAIT {details}; " + "; ".join(reasons)
+        minimum_price, minimum_depth = D(".12"), 5
+        q = quotes[side]
+    else:
+        # Previous experimental favorite-price filter, retained explicitly.
+        side = max(quotes, key=lambda k: quotes[k]["bid"])
+        q = quotes[side]
+        reasons = momentum_reasons(q, now, end, held_asset)
+        context = f"{slug}: {end-now:.0f}s left; {side} ask={q['ask']}"
+        if reasons:
+            return f"WAIT {context}; " + "; ".join(reasons)
     arrival = now + .5
     with db:
         record(db, slug, "intent", side=side, limit=q["ask"], arrival=arrival,
-               clock_uncertainty=clock.uncertainty)
+               clock_uncertainty=clock.uncertainty, strategy=strategy,
+               model_version=info.get('strategy') if info else None)
     time.sleep(.5)
     # Arrival is expressed using the conservative exchange-clock upper bound.
-    # Allow that uncertainty to elapse on the monotonic clock before declaring
-    # the real exchange's snapshot too old. Keep the timestamp gate unchanged.
+    # Allow that uncertainty to elapse before declaring an exchange snapshot old.
     wait_budget = 2 + (clock.uncertainty or 0)
     deadline = time.monotonic() + wait_budget
     try:
@@ -393,12 +425,12 @@ def cycle(db, asset="btc"):
     with db:
         record(db, slug, "arrival-book", quote=fresh)
     cancelled = []
-    if fresh["ask"] < D(".65"):
-        cancelled.append(f"arrival ask {fresh['ask']} below 0.65")
+    if fresh["ask"] < minimum_price:
+        cancelled.append(f"arrival ask {fresh['ask']} below {minimum_price}")
     if fresh["ask"] > q["ask"]:
         cancelled.append(f"ask moved from limit {q['ask']} to {fresh['ask']}")
-    if fresh["size"] < 10:
-        cancelled.append(f"arrival ask depth {fresh['size']} < 10 shares")
+    if fresh["size"] < minimum_depth:
+        cancelled.append(f"arrival ask depth {fresh['size']} < {minimum_depth} shares")
     if clock.now() >= end-2:
         cancelled.append("too close to market expiry")
     if cancelled:
@@ -406,8 +438,23 @@ def cycle(db, asset="btc"):
             record(db, slug, "cancel", reasons=cancelled)
         return f"CANCEL {slug}: " + "; ".join(cancelled)
     if fill(db, slug, side, tokens[side], end, fresh["ask"], rate):
-        return f"PAPER BUY {slug}: 5 {side} shares @ {fresh['ask']} plus simulated fee"
+        return f"PAPER BUY {slug}: 5 {side} shares @ {fresh['ask']} plus simulated fee ({strategy})"
     return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"
+
+
+def momentum_reasons(q, now, end, held_asset):
+    reasons = []
+    if held_asset:
+        reasons.append(f"shared account exposure already held by {held_asset.upper()}")
+    if not 30 <= end-now <= 90:
+        reasons.append("entry window requires 30-90s remaining")
+    if not D(".65") <= q["ask"] <= D(".85"):
+        reasons.append("price must be 0.65-0.85")
+    if q["support"] < 2*q["size"]:
+        reasons.append(f"bid depth {q['support']} < 2 x ask depth {q['size']}")
+    if q["size"] < 10:
+        reasons.append(f"ask depth {q['size']} < 10 shares")
+    return reasons
 
 
 def writer_lock(root):
@@ -428,6 +475,7 @@ def main(args):
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--probe", action="store_true", help="read public books without writing to the account")
     parser.add_argument("--assets", default=",".join(ASSETS), help="comma-separated subset of btc,eth,sol,xrp")
+    parser.add_argument("--strategy", choices=("oracle_fusion", "momentum"), default="oracle_fusion")
     opts = parser.parse_args(args)
     assets = tuple(dict.fromkeys(value.strip().lower() for value in opts.assets.split(",")))
     if not assets or any(asset not in ASSETS for asset in assets):
@@ -449,7 +497,9 @@ def main(args):
     else:
         from .logx import init_logging
         path = init_logging(mode="paper")
-        print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | shared persistent $100 paper account")
+        print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | strategy={opts.strategy} | shared persistent $100 paper account")
+        if opts.strategy == 'oracle_fusion':
+            print("[warn] Experimental TWAP proxy model; uncalibrated probabilities, no validated trading edge")
         if path:
             print(f"[log] {path}")
         print(account_line(summary(db)), flush=True)
@@ -469,7 +519,7 @@ def main(args):
               "Use --probe for a read-only market check.")
         return 1
     try:
-        return run_loop(db, opts.once, assets)
+        return run_loop(db, opts.once, assets, opts.strategy)
     finally:
         guard.close()
         db.close()
@@ -488,7 +538,7 @@ def status_line(message):
     return f"[status] {message}"
 
 
-def run_loop(db, once, assets=ASSETS):
+def run_loop(db, once, assets=ASSETS, strategy="oracle_fusion"):
     last_summary = summary(db)
     while True:
         failed = False
@@ -502,7 +552,7 @@ def run_loop(db, once, assets=ASSETS):
         for asset in work_assets:
             try:
                 previous_sync = clock.synced
-                decision = cycle(db, asset)
+                decision = cycle(db, asset, strategy=strategy)
                 if clock.synced != previous_sync:
                     print(f"[clock] exchange time calibrated; conservative uncertainty {clock.uncertainty:.3f}s", flush=True)
             except NoLiquidityError as error:

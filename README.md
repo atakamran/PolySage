@@ -5,11 +5,12 @@ requests and the standard library. It ignores .env and disables live execution.
 
     python run.py paper --once
     python run.py paper --probe
-    python run.py paper
+    python run.py paper --strategy oracle_fusion
+    python run.py paper --strategy momentum
     python run.py paper --assets btc,eth,sol,xrp
     python run.py paper --status
     python run.py paper --history
-    python -m unittest test_paper
+    python -m unittest discover
 
 The default, trade and run commands share data/paper_v2/account.db, initialized
 once with $100 virtual cash. Preserve the directory. Missing DB inside it halts
@@ -20,8 +21,37 @@ BTC, ETH, SOL and XRP five-minute markets are monitored by default. Use
 All four share the existing account, one open position and account-wide risk
 limits. An empty or unavailable book for one coin does not stop the others.
 
-The experimental 5m filter follows the favorite at 65–85 cents with strong
-bid depth and 30–90 seconds remaining. Both books required. Recheck depth
+`oracle_fusion` is the new default experimental paper strategy. It is inspired
+by the legacy strategy, with a model for the current 60-second Chainlink TWAP
+market rules rather than a discovery-time spot reference.
+
+| Entry setting | oracle_fusion (default) | momentum (previous filter) |
+| --- | --- | --- |
+| Time remaining | 20–240 seconds | 30–90 seconds |
+| Ask range | 0.12–0.88 | 0.65–0.85 |
+| Signal | Uncalibrated model p >= 0.58 and estimated net edge >= 0.04 after entry fee | Best bid support >= twice best ask depth |
+| Observed ask depth | At least 5 shares | At least 10 shares |
+
+Fusion fetches the published opening price from Polymarket's website API and
+verifies the market's asset, five-minute duration, 60-second TWAP configuration
+and Chainlink resolution source. The website endpoint is undocumented and can
+change; missing/invalid references prevent entry. The predictor uses closed
+Binance one-second candles, with an opening-window basis adjustment, at least
+120 observed returns for volatility, and no future candles. Its Gaussian
+forecast models the average over the final 60 seconds, including the known
+part when less than 60 seconds remain. It assumes zero drift and a constant
+exchange/oracle basis within each market. These assumptions and probabilities
+are uncalibrated. Binance data is a predictor proxy, never an official oracle
+observation or a settlement fallback. The actual authenticated Chainlink feed
+is not connected. No strategy is proven best or profitable by this change.
+Predictions, model version, reference and source are stored with decision events.
+The runner warms the window reference first, then acquires the predictor and
+both books concurrently after market metadata validation. Predictor age must
+remain within five seconds and book age within two seconds; clock recovery
+during acquisition discards the prediction.
+
+Both books are required. Positions are held for official settlement; legacy
+managed exits are not enabled in this implementation. Recheck depth
 after a modeled minimum 500 ms delay. A post-arrival snapshot can be acquired
 within an additional two seconds plus the conservative clock uncertainty;
 the snapshot must still be at or after simulated arrival and at most two
@@ -31,7 +61,9 @@ the original and observed prices. Five shares, one position, $5 daily loss and
 $10 drawdown limits including proposed exposure. Explicit market fee metadata
 is required: BTC uses rate 0.05 and ETH/SOL/XRP use 0.01, with exponent 1,
 as documented at https://docs.polymarket.com/trading/fees. Unknown schedules
-skip entry. Official binary payouts only.
+skip entry. Official binary payouts only. Final closed V2 oracle resolutions
+and legacy UMA resolutions are supported; active/disputed or fractional payout
+states remain pending.
 Pending exposure is carried at cost. Reserved cash stays zero for synchronous
 all-or-none virtual fills. REST snapshots cannot prove execution or live P&L.
 
@@ -82,7 +114,9 @@ indicate that the feed is idle. The experimental filter can skip whole markets.
 Plain-text logs are saved in `data/logs/paper_*.log`. Redirected output and
 `NO_COLOR` disable ANSI colors. `--status`, `--history`, and `--probe` retain
 their uncolored data output; `--probe` checks every selected coin without
-opening or modifying the account.
+opening or modifying the account. The probe checks books and fee metadata,
+not the Fusion predictor. Use `--once --strategy oracle_fusion` for one full
+paper decision cycle (it may record a simulated fill in the existing account).
 
 ## Superseded V1 reference
 
