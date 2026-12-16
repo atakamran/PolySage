@@ -5,6 +5,7 @@ Binance proxy with a window-opening basis adjustment, NOT live Chainlink data.
 Gaussian probabilities and constant-basis assumptions are not calibrated.
 """
 import math
+import threading
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from statistics import NormalDist
@@ -106,7 +107,7 @@ def choose(info, quotes, *, end, now, rate):
     return (side if eligible else None), reasons
 
 
-class Fusion:
+class Fusion(threading.local):
     def __init__(self):
         self._references = {}
 
@@ -116,6 +117,12 @@ class Fusion:
             return self._references[key]
         slug = f"{asset}-updown-5m-{start}"
         event = fetch("https://gamma-api.polymarket.com/events/slug/"+slug)
+        self.validate(event, asset, start)
+        return self.published(asset, start, fetch)
+
+    @staticmethod
+    def validate(event, asset, start):
+        slug = f"{asset}-updown-5m-{start}"
         market, = event['markets']
         config = market.get('cryptoMarketConfig') or {}
         expected_source = f"https://data.chain.link/streams/{asset}-usd-twap-60s-streams"
@@ -128,6 +135,9 @@ class Fusion:
         if any(not isinstance(raw, str) or datetime.fromisoformat(raw.replace('Z', '+00:00')).timestamp() != expected
                for raw, expected in boundaries):
             raise ValueError("Inconsistent reference market window")
+
+    def published(self, asset, start, fetch):
+        key = (asset, start)
         iso = lambda second: datetime.fromtimestamp(second, timezone.utc).isoformat().replace('+00:00','Z')
         query = urlencode(dict(symbol=asset.upper(), eventStartTime=iso(start),
                                variant='fiveminute', endDate=iso(start+300)))
@@ -136,7 +146,7 @@ class Fusion:
         if isinstance(raw, bool) or raw is None:
             raise ValueError("Published opening reference unavailable")
         value = float(raw)
-        if not math.isfinite(value) or value <= 0 or int(response['timestamp']) < start*1000:
+        if not math.isfinite(value) or value <= 0 or not start*1000 <= int(response['timestamp']) < (start+300)*1000:
             raise ValueError("Invalid published opening reference")
         self._references[key] = value
         if len(self._references) > 20:

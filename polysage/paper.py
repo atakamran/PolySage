@@ -1,5 +1,9 @@
 """Public-data-only four-coin 5m paper experiment. No wallet or SDK imports."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from . import execution, public_http
+from .stream import Feed
+
 import json
 import re
 import sqlite3
@@ -33,7 +37,7 @@ class NoLiquidityError(ValueError):
     """A valid snapshot lacks liquidity suitable for the configured entry."""
 
 
-class MarketClock:
+class MarketClock(threading.local):
     def __init__(self):
         self.offset = None
         self.synced = None
@@ -83,6 +87,7 @@ class MarketClock:
 
 
 clock = MarketClock()
+local = threading.local()
 
 
 def account(root=ROOT):
@@ -114,24 +119,50 @@ def record(db, slug, kind, **detail):
 
 
 def summary(db):
+    if db.in_transaction:
+        return _summary(db)
+    with db:
+        db.execute("begin")
+        return _summary(db)
+
+
+def _summary(db):
     exp, start = db.execute("select * from experiment").fetchone()
     cash = peak = start
-    day = int(clock.now() // 86400)
+    max_dd = active = expired = 0
+    now = clock.now()
+    day = int(now // 86400)
     daily = fees = pending = wins = losses = 0
-    for cost, fee, paid, settled in db.execute(
-            "select cost,fee,paid,settled from orders order by filled"):
+    for cost, fee, paid, settled, expiry in db.execute(
+            "select cost,fee,paid,settled,expiry from orders order by settled is null,settled,rowid"):
         cash -= cost
         fees += fee
         if paid is None:
             pending += cost
+            if expiry <= now:
+                expired += cost
+            else:
+                active += cost
         else:
             cash += paid
             peak = max(peak, cash)
+            max_dd = max(max_dd, peak-cash)
             wins += paid > cost
             losses += paid < cost
             if int(settled // 86400) == day:
                 daily += paid - cost
-    return dict(experiment=exp, initial=start/UNIT, cash=cash/UNIT, reserved=0,
+    reserved = 0
+    if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
+        reserved = db.execute("select coalesce(sum(amount),0) from reservation").fetchone()[0]
+    value = None if pending else 0
+    if active:
+        mark = db.execute("""select e.ts,e.detail from events e join orders o on o.slug=e.slug
+            where o.paid is null and e.kind='mark' order by e.rowid desc limit 1""").fetchone()
+        if mark and 0 <= now-mark[0] <= 2:
+            value = json.loads(mark[1])["bid_value"]
+    return dict(experiment=exp, initial=start/UNIT, cash=(cash-reserved)/UNIT, reserved=reserved/UNIT,
+                active_cost=active/UNIT, awaiting_settlement=expired/UNIT,
+                unrealized_value=value, max_drawdown=max_dd/UNIT,
                 unsettled_cost=pending/UNIT, equity_at_cost=(cash+pending)/UNIT,
                 realized=(cash+pending-start)/UNIT, fees=fees/UNIT, today=daily/UNIT,
                 drawdown=(peak-cash-pending)/UNIT, wins=wins, losses=losses,
@@ -153,9 +184,12 @@ def get(url, *, book_tokens=None):
             raise ValueError('POST is restricted to public book queries')
         request.data = json.dumps([dict(token_id=t) for t in book_tokens]).encode()
         request.add_header('Content-Type', 'application/json')
+    fast = getattr(local, "running", False)
+    timeout = (2 if parts.path in ("/time", "/book", "/books") else 4) if fast else 15
     for attempt in range(2):
+        sent = time.monotonic()
         try:
-            with urlopen(request, timeout=15) as response:
+            with urlopen(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as error:
             error.close()
@@ -170,8 +204,12 @@ def get(url, *, book_tokens=None):
             if attempt == 1:
                 kind = "connection/TLS timed out" if isinstance(reason, TimeoutError) else "connection/TLS failed"
                 raise OSError(f"market data {endpoint}: {kind} after 2 attempts "
-                              "(15s timeout); check network/proxy connectivity") from error
-            time.sleep(1)
+                              f"({timeout}s timeout); check network/proxy connectivity") from error
+
+        finally:
+            if hasattr(local, "timings"):
+                local.timings.append((parts.hostname+parts.path, round((time.monotonic()-sent)*1000, 2)))
+        time.sleep(.15 if fast else 1)
 
 
 def array(value):
@@ -183,10 +221,14 @@ def market(slug):
     m, = event["markets"]
     if event["slug"] != slug or m["slug"] != slug:
         raise ValueError("Wrong market")
+    if getattr(local, "running", False) and m.get("closed") is False:
+        asset, _, _, start = slug.split("-")
+        Fusion.validate(event, asset, int(start))
+        local.observed = slug
     names = [x.upper() for x in array(m["outcomes"])]
     tokens = array(m["clobTokenIds"])
     if (sorted(names) != ["DOWN", "UP"] or len(set(tokens)) != 2
-            or len(tokens) != 2 or not all(t.isdigit() for t in tokens)):
+            or len(tokens) != 2 or not all(isinstance(t, str) and t.isascii() and t.isdigit() and str(int(t)) == t and int(t)>0 for t in tokens)):
         raise ValueError("Unknown token mapping")
     return m, dict(zip(names, tokens))
 
@@ -248,6 +290,10 @@ def parse_book(b, token, after=0):
                 continue
             raise ValueError(f"Invalid {key} depth: {reason}")
         rows.sort()
+        if len({p for p, _ in rows}) != len(rows):
+            raise ValueError("Duplicate depth price")
+        if key == "asks":
+            ladder = rows
         levels[key] = rows[0 if key == "asks" else -1]
     ask, size = levels["asks"]
     bid, support = levels["bids"]
@@ -255,25 +301,60 @@ def parse_book(b, token, after=0):
         raise ValueError(f"Crossed book (bid={bid}, ask={ask})")
     if ask-bid > D(".02"):
         raise NoLiquidityError(f"Bid/ask spread {ask-bid} exceeds 0.02 maximum (bid={bid}, ask={ask})")
-    return dict(ts=ts, ask=ask, size=size, bid=bid, support=support)
+    return dict(ts=ts, ask=ask, size=size, bid=bid, support=support, asks=ladder,
+                tick=tick, minimum=D(str(b["min_order_size"])), condition=b.get("market"))
 
 
-def fill(db, slug, side, token, end, price, rate):
-    # Five-share FOK at the observed ask. No partial exit or synthetic fallback.
-    fee = (5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
-    cost = int((5*price+fee)*UNIT)
+def reserve(db, slug, amount, **detail):
     with db:
         db.execute("begin immediate")
+        db.execute("create table if not exists reservation(slot integer primary key check(slot=1), slug text, amount integer)")
+        state = summary(db)
+        if (not 0 < amount <= 5*UNIT or state["reserved"] or state["unsettled_cost"]
+                or amount > round(state["cash"]*UNIT)
+                or db.execute("select 1 from orders where slug=?", (slug,)).fetchone()):
+            record(db, slug, "skip-risk", reason="duplicate or exposure")
+            return False
+        db.execute("insert into reservation values(1,?,?)", (slug, amount))
+        record(db, slug, "intent", version=execution.VERSION, tif="FOK", **detail)
+    return True
+
+
+def release(db, slug, **detail):
+    with db:
+        if db.execute("delete from reservation where slug=?", (slug,)).rowcount:
+            record(db, slug, "cancel", **detail)
+
+
+def recover(db):
+    # Called only after taking the exclusive runner lock. No remote orders exist.
+    if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
+        for slug, in db.execute("select slug from reservation").fetchall():
+            release(db, slug, reason="interrupted paper intent")
+
+
+def fill(db, slug, side, token, end, price, rate, match=None):
+    # Five-share FOK at the observed ask. No partial exit or synthetic fallback.
+    fee = (5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
+    if match:
+        if match["shares"] != 5 or match["tif"] != "FOK":
+            raise ValueError("Ledger accepts only completed five-share FOK orders")
+        fee = match["fee"]
+    cost = int(((match["gross"] if match else 5*price)+fee)*UNIT)
+    with db:
+        db.execute("begin immediate")
+        if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
+            db.execute("delete from reservation where slug=?", (slug,))
         s = summary(db)
         if (not 0 < cost <= 5*UNIT or cost > round(s["cash"]*UNIT)
-                or s["unsettled_cost"] or s["today"]-cost/UNIT < -5
+                or s["reserved"] or s["unsettled_cost"] or s["today"]-cost/UNIT < -5
                 or s["drawdown"]+cost/UNIT > 10 or clock.now() >= end
                 or db.execute("select 1 from orders where slug=?", (slug,)).fetchone()):
             record(db, slug, "skip-risk")
             return
         db.execute("insert into orders values (?,?,?,?,?,?,?,NULL,NULL,NULL)",
                    (slug, side, token, end, cost, int(fee*UNIT), clock.now()))
-        record(db, slug, "fill", price=price, shares=5, fee=fee)
+        record(db, slug, "fill", price=price, shares=5, fee=fee, execution=match)
     return True
 
 
@@ -286,8 +367,8 @@ def resolve(db, slug, side, token):
         return
     with db:
         updated = db.execute("""update orders set paid=?, outcome=?, settled=?
-            where slug=? and paid is null and expiry<=?""",
-            (5*UNIT if winner == side else 0, winner, clock.now(), slug, clock.now()))
+            where slug=? and paid is null and expiry<=? and side=? and token=?""",
+            (5*UNIT if winner == side else 0, winner, clock.now(), slug, clock.now(), side, token))
         if updated.rowcount:
             record(db, slug, "virtual-payout", winner=winner)
 
@@ -322,10 +403,34 @@ def observe(asset="btc", *, prediction=None):
         raise ValueError(f"Unsupported {asset.upper()} fee schedule")
     # Slow predictor I/O must finish before the short-lived execution quotes.
     # A single public batch read avoids waiting on a second HTTP connection.
+    condition = m.get("conditionId")
+    if getattr(local, "running", False) and not condition:
+        raise ValueError("Missing market condition ID")
+    if getattr(local, "running", False) and condition:
+        if local.feed is None or (local.feed.tokens, local.feed.condition) != (tuple(tokens.values()), condition):
+            if local.feed:
+                local.feed.close()
+            local.feed = Feed(tokens.values(), condition)
+            local.feed.worker.start()
     info = prediction() if prediction else None
-    quotes = books(tokens)
+    quotes = None
+    if getattr(local, "feed", None) and condition:
+        rows = local.feed.read()
+        if set(rows) == set(tokens.values()):
+            try:
+                quotes = {side: parse_book(dict(rows[token], tick_size=m["orderPriceMinTickSize"],
+                                                min_order_size=m["orderMinSize"]), token)
+                          for side, token in tokens.items()}
+                local.source = "ws"
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                pass
+    if quotes is None:
+        quotes = books(tokens)
+        local.source = "rest"
+    if condition and any(q.get("condition") != condition for q in quotes.values()):
+        raise ValueError("Wrong book condition")
     now = clock.now()
-    if any(now-q["ts"] > 2 for q in quotes.values()):
+    if any(not 0 <= now-q["ts"] <= 2 for q in quotes.values()):
         raise BookTimingError("Batch books expired before decision")
     if now >= end:
         raise BookTimingError("Market expired during snapshot")
@@ -362,8 +467,16 @@ def cycle(db, asset="btc", strategy="momentum"):
             if paid is not None:
                 return f"SETTLED {held[0]}: official outcome; virtual payout ${paid/UNIT:.2f}"
             return f"WAIT {held[0]}: expired position pending official resolution"
+        if getattr(local, "running", False):
+            mark = book(held[2])
+            if mark["support"] >= 5:
+                with db:
+                    db.execute("insert into events values (?,?,?,?)", (mark["ts"], held[0], "mark",
+                               json.dumps(dict(bid_value=float(5*mark["bid"])))))
         return f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry"
     info = None
+    if strategy == "momentum" and getattr(local, "running", False) and clock.synced is None:
+        clock.sync()
     if strategy == "oracle_fusion":
         if clock.synced is None or time.monotonic()-clock.synced >= 60:
             clock.sync()
@@ -376,18 +489,23 @@ def cycle(db, asset="btc", strategy="momentum"):
     else:
         slug, tokens, end, rate, quotes = snapshot(asset)
     now = clock.now()
-    with db:
-        record(db, slug, "snapshot", quotes=quotes, strategy=strategy)
-    if any(now-q["ts"] > 2 for q in quotes.values()):
+    if any(not 0 <= now-q["ts"] <= 2 for q in quotes.values()):
         return f"SKIP {slug}: books became stale before decision"
     if sum(q["ask"] for q in quotes.values()) < 1 or sum(q["bid"] for q in quotes.values()) > 1:
         return f"SKIP {slug}: UP/DOWN quotes inconsistent across snapshots"
+    with db:
+        record(db, slug, "snapshot", quotes=quotes, strategy=strategy, rate=rate,
+               tokens=tokens, end=end, decision_ts=now, source=getattr(local, "source", None))
     minimum_price, minimum_depth = D(".65"), 10
     if info is not None:
         if info['slug'] != slug:
             return f"WAIT {slug}: reference window changed during prediction"
         with db:
             record(db, slug, "prediction", prediction=info)
+        if (getattr(local, "running", False) and 60 <= end-now <= 90
+                and getattr(local, "sampled", None) != slug and 0 <= now-info["asof"] <= 5):
+            local.sampled = slug
+            local.shadow = (slug, now, tokens, quotes, end)
         side, reasons = fusion_choice(info, quotes, end=end, now=now, rate=rate)
         details = (f"{slug}: {end-now:.0f}s left; fusion P(up)={info['p_up']:.3f} "
                    f"[uncalibrated proxy]; PTB={info['reference']:.6f}")
@@ -405,12 +523,29 @@ def cycle(db, asset="btc", strategy="momentum"):
         context = f"{slug}: {end-now:.0f}s left; {side} ask={q['ask']}"
         if reasons:
             return f"WAIT {context}; " + "; ".join(reasons)
-    arrival = now + .5
-    with db:
-        record(db, slug, "intent", side=side, limit=q["ask"], arrival=arrival,
-               clock_uncertainty=clock.uncertainty, strategy=strategy,
-               model_version=info.get('strategy') if info else None)
-    time.sleep(.5)
+    started = time.monotonic()
+    submitted = clock.now()
+    if any(not 0 <= submitted-quote["ts"] <= 2 for quote in quotes.values()):
+        return f"SKIP {slug}: books became stale before intent"
+    if info and not 0 <= submitted-info["asof"] <= 5:
+        return f"SKIP {slug}: predictor stale before intent"
+    arrival = submitted + execution.DELAY
+    maximum = int((5*q["ask"] + (5*rate*q["ask"]*(1-q["ask"])).quantize(
+        D(".00001"), rounding=ROUND_HALF_UP))*UNIT)
+    if not reserve(db, slug, maximum, side=side, limit=q["ask"], arrival=arrival,
+                   clock_uncertainty=clock.uncertainty, strategy=strategy, rate=rate,
+                   model_version=info.get('strategy') if info else None):
+        return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"
+    try:
+        return arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
+                      minimum_depth, arrival, started)
+    finally:
+        release(db, slug, reason="interrupted execution")
+
+
+def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
+           minimum_depth, arrival, started):
+    time.sleep(execution.DELAY)
     # Arrival is expressed using the conservative exchange-clock upper bound.
     # Allow that uncertainty to elapse before declaring an exchange snapshot old.
     wait_budget = 2 + (clock.uncertainty or 0)
@@ -429,16 +564,18 @@ def cycle(db, asset="btc", strategy="momentum"):
                     raise
                 time.sleep(max(0, min(.25, deadline-time.monotonic())))
     except BookTimingError as error:
-        with db:
-            record(db, slug, "cancel", reason=str(error), acquisition_budget=wait_budget)
+        release(db, slug, reason=str(error), acquisition_budget=wait_budget)
         return f"CANCEL {slug}: no valid post-arrival book within {wait_budget:.3f}s; {error}"
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
-        with db:
-            record(db, slug, "cancel", reason="arrival book unavailable")
+        release(db, slug, reason="arrival book unavailable")
         raise
+    received = clock.now()
     with db:
-        record(db, slug, "arrival-book", quote=fresh)
+        record(db, slug, "arrival-book", quote=fresh, received=received,
+               latency_ms=round((time.monotonic()-started)*1000, 2))
     cancelled = []
+    if q.get("condition") != fresh.get("condition"):
+        cancelled.append("arrival condition mismatch")
     if fresh["ask"] < minimum_price:
         cancelled.append(f"arrival ask {fresh['ask']} below {minimum_price}")
     if fresh["ask"] > q["ask"]:
@@ -448,10 +585,18 @@ def cycle(db, asset="btc", strategy="momentum"):
     if clock.now() >= end-2:
         cancelled.append("too close to market expiry")
     if cancelled:
-        with db:
-            record(db, slug, "cancel", reasons=cancelled)
+        release(db, slug, reasons=cancelled)
         return f"CANCEL {slug}: " + "; ".join(cancelled)
-    if fill(db, slug, side, tokens[side], end, fresh["ask"], rate):
+    match = None
+    if getattr(local, "running", False) and "asks" not in fresh:
+        raise ValueError("Missing validated depth")
+    if "asks" in fresh:
+        match = execution.execute(fresh, limit=q["ask"], rate=rate, arrival=arrival,
+                                  received=received, expiry=end)
+        if not match:
+            release(db, slug, reason="FOK depth")
+            return f"CANCEL {slug}: insufficient FOK depth"
+    if fill(db, slug, side, tokens[side], end, fresh["ask"], rate, match):
         return f"PAPER BUY {slug}: 5 {side} shares @ {fresh['ask']} plus simulated fee ({strategy})"
     return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"
 
@@ -482,6 +627,103 @@ def writer_lock(root):
     return guard
 
 
+ERRORS = (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError)
+
+
+def probe(asset):
+    start = time.monotonic()
+    local.timings = []
+    try:
+        slug, _, end, rate, quotes = snapshot(asset)
+        result = dict(asset=asset, slug=slug, remaining=end-clock.now(),
+                      fee_rate=rate, clock_uncertainty=clock.uncertainty, quotes=quotes)
+    except ERRORS as exc:
+        result = dict(asset=asset, error=str(exc))
+    finally:
+        public_http.close()
+    result.update(elapsed_ms=round((time.monotonic()-start)*1000, 2), requests=local.timings)
+    return result
+
+
+def shadow(db, slug, decision, tokens, quotes, end):
+    # After the strategy has returned, never delay an order to obtain research data.
+    arrival = decision+execution.DELAY
+    time.sleep(max(0, arrival-clock.now()))
+    if clock.now() > arrival+2:
+        return
+    try:
+        fresh = books(tokens)
+        received = clock.now()
+        if not arrival <= received <= min(end-2, arrival+2):
+            return
+        if any(not arrival <= q["ts"] <= received or q["condition"] != quotes[k]["condition"]
+               for k, q in fresh.items()):
+            return
+        with db:
+            record(db, slug, "shadow", decision_ts=decision, received=received, quotes=fresh)
+    except ERRORS as exc:
+        with db:
+            record(db, slug, "shadow-error", reason=str(exc))
+
+
+def monitor(path, asset, strategy, stop, watch):
+    local.running = True
+    local.feed = None
+    try:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True)) as db:
+            while not stop.is_set():
+                if not watch and not db.execute("select 1 from orders where paid is null and slug like ?",
+                                                (asset+"-%",)).fetchone():
+                    return
+                start = time.monotonic()
+                local.timings = []
+                local.observed = local.source = local.shadow = None
+                try:
+                    decision = cycle(db, asset, strategy)
+                    category = decision.split()[0]
+                    message = status_line(decision)
+                    if category in ("WAIT", "SKIP") and any(x in decision for x in (
+                            "stale", "predictor age", "window changed", "quotes inconsistent")):
+                        category = "data_error"
+                    if "shared account exposure" in decision:
+                        category = "exposure"
+                except NoLiquidityError as exc:
+                    category, message = "liquidity", f"[skip] {asset.upper()} | {exc}"
+                except ERRORS as exc:
+                    category, message = "data_error", f"[warn] {asset.upper()} | {exc}"
+                elapsed = round((time.monotonic()-start)*1000, 2)
+                with db:
+                    record(db, local.observed or asset, "cycle", category=category,
+                           message=message, requests=local.timings, elapsed_ms=elapsed,
+                           source=local.source, ws_error=local.feed.error if local.feed else None)
+                print(message, flush=True)
+                if local.shadow:
+                    shadow(db, *local.shadow)
+                stop.wait(5)
+    finally:
+        if local.feed:
+            local.feed.close()
+        public_http.close()
+        local.running = False
+
+
+def parallel(db, assets, strategy):
+    path = Path(db.execute("pragma database_list").fetchone()[2])
+    stop = threading.Event()
+    held = {slug.split("-")[0] for slug, in db.execute("select slug from orders where paid is null")}
+    work = set(assets) | held.intersection(ASSETS)
+    with ThreadPoolExecutor(len(work), thread_name_prefix="paper") as pool:
+        try:
+            futures = [pool.submit(monitor, path, a, strategy, stop, a in assets) for a in work]
+            while futures:
+                done, futures = wait(futures, timeout=.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+        finally:
+            stop.set()
+    return 0
+
+
 def main(args):
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -496,14 +738,10 @@ def main(args):
         parser.error("--assets must contain btc,eth,sol,xrp or a subset")
     if opts.probe:
         failed = False
-        for asset in assets:
-            try:
-                slug, _, end, rate, quotes = snapshot(asset)
-                print(json.dumps(dict(asset=asset, slug=slug, remaining=end-clock.now(),
-                                      fee_rate=rate, clock_uncertainty=clock.uncertainty, quotes=quotes), default=str))
-            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
-                print(json.dumps(dict(asset=asset, error=str(error))))
-                failed = True
+        with ThreadPoolExecutor(len(assets)) as pool:
+            for result in pool.map(probe, assets):
+                print(json.dumps(result, default=str), flush=True)
+                failed |= "error" in result
         return 2 if failed else 0
     db = account()
     if opts.history or opts.status:
@@ -514,6 +752,7 @@ def main(args):
         print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | strategy={opts.strategy} | shared persistent $100 paper account")
         if opts.strategy == 'oracle_fusion':
             print("[warn] Experimental TWAP proxy model; uncalibrated probabilities, no validated trading edge")
+        print("[warn] Chainlink PolyBolt unavailable in public mode (authenticated feed)")
         if path:
             print(f"[log] {path}")
         print(account_line(summary(db)), flush=True)
@@ -533,7 +772,19 @@ def main(args):
               "Use --probe for a read-only market check.")
         return 1
     try:
-        return run_loop(db, opts.once, assets, opts.strategy)
+        recover(db)
+        if not opts.once:
+            with account_heartbeat(db):
+                return parallel(db, assets, opts.strategy)
+        local.running = True
+        local.feed = None
+        try:
+            return run_loop(db, opts.once, assets, opts.strategy)
+        finally:
+            if local.feed:
+                local.feed.close()
+            local.feed = None
+            local.running = False
     finally:
         guard.close()
         db.close()
