@@ -117,3 +117,95 @@ class ClockBudgetTests(unittest.TestCase):
                 clock.sync()
             self.assertEqual(get.call_count, count)
             self.assertIsNone(clock.offset)
+
+
+class ArrivalExecutionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name) / "account"
+        self.db = p.account(self.root)
+        self.addCleanup(lambda: self.db.close())
+        self.now = 1800000240
+        self.mono = 10.0
+        self.clock = p.MarketClock()
+        self.clock.uncertainty = 1.397
+        self.clock.now = lambda: self.now+self.mono-10
+        self.observation = ("eth-updown-5m-1800000000", {"UP": "1", "DOWN": "2"},
+                            self.now+60, p.D(".01"), {
+            "UP": dict(ts=self.now, ask=p.D(".80"), bid=p.D(".79"), size=p.D(10), support=p.D(25)),
+            "DOWN": dict(ts=self.now, ask=p.D(".21"), bid=p.D(".20"), size=p.D(10), support=p.D(25))})
+
+    def sleep(self, delay):
+        self.mono += delay
+
+    def quote(self, ts, ask=".80", bid=".79"):
+        return dict(timestamp=str(int(ts*1000)), asset_id="1", tick_size=".01", min_order_size="5",
+                    asks=[dict(price=ask, size="10")], bids=[dict(price=bid, size="25")])
+
+    def test_eligible_signal_fills_after_clock_uncertainty_then_survives_restart(self):
+        calls = []
+        def fetch(url):
+            self.mono += 1.1 if not calls else .7
+            calls.append(url)
+            return self.quote(self.clock.now()-self.clock.uncertainty)
+        with patch.object(p, "clock", self.clock), patch.object(p, "snapshot", return_value=self.observation), \
+                patch.object(p.time, "sleep", side_effect=self.sleep), \
+                patch.object(p.time, "monotonic", side_effect=lambda: self.mono), \
+                patch.object(p, "get", side_effect=fetch):
+            message = p.cycle(self.db, "eth")
+        self.assertIn("PAPER BUY", message)
+        self.assertEqual(len(calls), 2)
+        self.assertAlmostEqual(p.summary(self.db)["cash"], 95.992)
+        self.db.close()
+        self.db = p.account(self.root)
+        self.assertAlmostEqual(p.summary(self.db)["unsettled_cost"], 4.008)
+
+    def test_no_postarrival_snapshot_cancels_without_spending(self):
+        def fetch(url):
+            self.mono += .6
+            return self.quote(self.now+.1)
+        with patch.object(p, "clock", self.clock), patch.object(p, "snapshot", return_value=self.observation), \
+                patch.object(p.time, "sleep", side_effect=self.sleep), \
+                patch.object(p.time, "monotonic", side_effect=lambda: self.mono), \
+                patch.object(p, "get", side_effect=fetch):
+            self.assertIn("CANCEL", p.cycle(self.db, "eth"))
+        self.assertEqual(p.summary(self.db)["cash"], 100)
+        self.assertEqual(self.db.execute("select count(*) from orders").fetchone()[0], 0)
+
+    def test_slow_but_valid_arrival_response_can_fill(self):
+        self.clock.uncertainty = 0
+        def fetch(url):
+            self.mono += 1.3
+            return self.quote(self.clock.now())
+        with patch.object(p, "clock", self.clock), patch.object(p, "snapshot", return_value=self.observation), \
+                patch.object(p.time, "sleep", side_effect=self.sleep), \
+                patch.object(p.time, "monotonic", side_effect=lambda: self.mono), \
+                patch.object(p, "get", side_effect=fetch):
+            self.assertIn("PAPER BUY", p.cycle(self.db, "eth"))
+
+    def test_response_after_acquisition_budget_cannot_fill(self):
+        self.clock.uncertainty = 0
+        def fetch(url):
+            self.mono += 2.5
+            return self.quote(self.clock.now())
+        with patch.object(p, "clock", self.clock), patch.object(p, "snapshot", return_value=self.observation), \
+                patch.object(p.time, "sleep", side_effect=self.sleep), \
+                patch.object(p.time, "monotonic", side_effect=lambda: self.mono), \
+                patch.object(p, "get", side_effect=fetch):
+            self.assertIn("CANCEL", p.cycle(self.db, "eth"))
+        self.assertEqual(p.summary(self.db)["cash"], 100)
+
+    def test_price_movement_explains_cancellation_without_chasing(self):
+        with patch.object(p, "snapshot", return_value=self.observation), \
+                patch.object(p.clock, "now", return_value=self.now+1), patch.object(p.time, "sleep"), \
+                patch.object(p, "book", return_value=dict(ts=self.now+2, ask=p.D(".81"), size=p.D(10))):
+            message = p.cycle(self.db, "eth")
+        self.assertRegex(message, r"CANCEL.*0.80.*0.81")
+        self.assertEqual(p.summary(self.db)["cash"], 100)
+
+    def test_wide_spread_is_a_liquidity_skip_with_measured_values(self):
+        with patch.object(p, "get", return_value=self.quote(self.now, ask=".80", bid=".76")), \
+                patch.object(p.clock, "now", return_value=self.now):
+            with self.assertRaisesRegex(p.NoLiquidityError, r"spread.*0.04.*0.02"):
+                p.book("1")

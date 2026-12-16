@@ -25,7 +25,7 @@ class BookTimingError(ValueError):
 
 
 class NoLiquidityError(ValueError):
-    """A valid snapshot has no executable liquidity on one side."""
+    """A valid snapshot lacks liquidity suitable for the configured entry."""
 
 
 class MarketClock:
@@ -220,8 +220,10 @@ def book(token, after=0):
         levels[key] = rows[0 if key == "asks" else -1]
     ask, size = levels["asks"]
     bid, support = levels["bids"]
-    if not 0 < ask-bid <= D(".02"):
-        raise ValueError("Crossed or wide book")
+    if ask <= bid:
+        raise ValueError(f"Crossed book (bid={bid}, ask={ask})")
+    if ask-bid > D(".02"):
+        raise NoLiquidityError(f"Bid/ask spread {ask-bid} exceeds 0.02 maximum (bid={bid}, ask={ask})")
     return dict(ts=ts, ask=ask, size=size, bid=bid, support=support)
 
 
@@ -359,27 +361,50 @@ def cycle(db, asset="btc"):
         return f"WAIT {context}; " + "; ".join(reasons)
     arrival = now + .5
     with db:
-        record(db, slug, "intent", side=side, limit=q["ask"], arrival=arrival)
+        record(db, slug, "intent", side=side, limit=q["ask"], arrival=arrival,
+               clock_uncertainty=clock.uncertainty)
     time.sleep(.5)
+    # Arrival is expressed using the conservative exchange-clock upper bound.
+    # Allow that uncertainty to elapse on the monotonic clock before declaring
+    # the real exchange's snapshot too old. Keep the timestamp gate unchanged.
+    wait_budget = 2 + (clock.uncertainty or 0)
+    deadline = time.monotonic() + wait_budget
     try:
-        for attempt in range(5):
+        while True:
             try:
+                if time.monotonic() >= deadline:
+                    raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
                 fresh = book(tokens[side], arrival)
+                if time.monotonic() > deadline:
+                    raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
                 break
             except BookTimingError:
-                if attempt == 4 or clock.now() >= arrival+1:
+                if time.monotonic() >= deadline or clock.now() >= end-2:
                     raise
-                time.sleep(.25)
+                time.sleep(max(0, min(.25, deadline-time.monotonic())))
+    except BookTimingError as error:
+        with db:
+            record(db, slug, "cancel", reason=str(error), acquisition_budget=wait_budget)
+        return f"CANCEL {slug}: no valid post-arrival book within {wait_budget:.3f}s; {error}"
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError):
         with db:
             record(db, slug, "cancel", reason="arrival book unavailable")
         raise
     with db:
         record(db, slug, "arrival-book", quote=fresh)
-    if fresh["ask"] < D(".65") or fresh["ask"] > q["ask"] or fresh["size"] < 10 or clock.now() >= end-2:
+    cancelled = []
+    if fresh["ask"] < D(".65"):
+        cancelled.append(f"arrival ask {fresh['ask']} below 0.65")
+    if fresh["ask"] > q["ask"]:
+        cancelled.append(f"ask moved from limit {q['ask']} to {fresh['ask']}")
+    if fresh["size"] < 10:
+        cancelled.append(f"arrival ask depth {fresh['size']} < 10 shares")
+    if clock.now() >= end-2:
+        cancelled.append("too close to market expiry")
+    if cancelled:
         with db:
-            record(db, slug, "cancel")
-        return f"CANCEL {slug}: arrival price, depth, or expiry no longer permits the entry"
+            record(db, slug, "cancel", reasons=cancelled)
+        return f"CANCEL {slug}: " + "; ".join(cancelled)
     if fill(db, slug, side, tokens[side], end, fresh["ask"], rate):
         return f"PAPER BUY {slug}: 5 {side} shares @ {fresh['ask']} plus simulated fee"
     return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"

@@ -22,7 +22,12 @@ limits. An empty or unavailable book for one coin does not stop the others.
 
 The experimental 5m filter follows the favorite at 65–85 cents with strong
 bid depth and 30–90 seconds remaining. Both books required. Recheck depth
-after a modeled 500 ms delay. Five shares, one position, $5 daily loss and
+after a modeled minimum 500 ms delay. A post-arrival snapshot can be acquired
+within an additional two seconds plus the conservative clock uncertainty;
+the snapshot must still be at or after simulated arrival and at most two
+seconds old. A late or unavailable snapshot cancels the intent without a fill.
+The runner never chases an ask above the original limit; cancellations report
+the original and observed prices. Five shares, one position, $5 daily loss and
 $10 drawdown limits including proposed exposure. Explicit market fee metadata
 is required: BTC uses rate 0.05 and ETH/SOL/XRP use 0.01, with exponent 1,
 as documented at https://docs.polymarket.com/trading/fees. Unknown schedules
@@ -67,6 +72,8 @@ During a run, `WAIT` explains which entry conditions are unmet, `HOLD` shows
 an open position, and `PAPER BUY` / `SETTLED` report simulated account activity.
 The previous timestamped color logger is restored: yellow waits/skips, red
 data failures, green paper buys, and cyan account/settlement/clock messages.
+An empty side or positive spread above 0.02 is a yellow liquidity skip with
+the measured values; a crossed book remains an invalid-data failure.
 Account totals print at startup and when their values change. `NO TRADE`
 identifies data failures separately, including the outcome and whether depth
 is empty or contains an invalid price, tick, or size. Empty books cannot fill.

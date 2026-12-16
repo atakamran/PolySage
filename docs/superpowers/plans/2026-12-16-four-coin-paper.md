@@ -38,6 +38,28 @@
 
 Ruling: reuse the existing development branch rather than create another worktree, because this is a direct continuation of its paper-runner fixes.
 
+## Follow-up: simulated-arrival timing regression
+
+The ETH intent in the user's log passed the strategy filters, but the arrival
+retry used a one-second deadline against a clock upper bound whose uncertainty
+could exceed one second. A deterministic reproduction with 1.397s uncertainty
+failed before the correction.
+
+Acquisition now has a monotonic allowance of two seconds plus clock uncertainty
+after the minimum 500ms simulated delay. This does not relax the original limit,
+the post-arrival timestamp requirement, two-second freshness, depth, expiry or
+account risk checks. Responses completing after that allowance cancel safely;
+the underlying transport retains its own existing socket timeout/retry behavior.
+Cancellation logs include price changes or timing reasons. Wide positive spreads
+are yellow liquidity skips; crossed books remain data errors.
+
+`python -W error -m unittest discover -q`: 47 tests passed. New tests demonstrate
+an eligible ETH five-share fill with its 0.01 fee schedule, persistence across
+restart, safe cancellation without cash movement, no price chasing, and rejection
+of a response after the acquisition deadline. These are deterministic correctness
+tests, not observed trading performance. Independent review found no P1/P2 issue
+and independently ran all 47 tests.
+
 ## Review Focus
 
 - A failure or empty book for one coin must not stop the other three.
