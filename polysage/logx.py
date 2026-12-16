@@ -42,6 +42,9 @@ _TAG_COLOUR = {
     "auth": "green", "auth-v2": "green", "approve": "green",
     "balance": "bcyan", "watch": "bblue", "config error": "bred",
     "warn": "byellow", "paper sync": "grey",
+    "wait": "byellow", "skip": "yellow", "hold": "bblue",
+    "no trade": "bred", "paper buy": "bgreen", "settled": "bcyan",
+    "cancel": "byellow", "clock": "bcyan",
 }
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")

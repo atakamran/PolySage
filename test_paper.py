@@ -12,7 +12,7 @@ from polysage import paper as p
 class RecoveryTests(unittest.TestCase):
     def test_server_clock_bounds(self):
         clock = p.MarketClock()
-        with patch.object(p.time, "monotonic", side_effect=[10, 10.1, 10.4, 10.5, 10.6]), \
+        with patch.object(p.time, "monotonic", side_effect=[10, 10, 10.1, 10.4, 10.5, 10.6]), \
                 patch.object(p.time, "sleep"), patch.object(p, "get", return_value=1800000000):
             clock.sync()
             self.assertAlmostEqual(clock.now(), 1800000001.2, places=5)
@@ -47,7 +47,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_outcome_context_preserves_timing_recovery(self):
         market = dict(endDate="2027-01-15T08:05:00Z", closed=False,
-                      acceptingOrders=True, feesEnabled=True)
+                      acceptingOrders=True, feesEnabled=True, feeSchedule=dict(rate=".05", exponent=1))
         with patch.object(p.clock, "now", return_value=1800000240), \
                 patch.object(p, "market", return_value=(market, {"UP": "1", "DOWN": "2"})), \
                 patch.object(p, "book", side_effect=p.BookTimingError("stale")):
@@ -207,7 +207,7 @@ class PaperTests(unittest.TestCase):
         now = start+240
         m = dict(slug=f"btc-updown-5m-{start}", outcomes=["Down","Up"],
                  clobTokenIds=["22","11"], acceptingOrders=True, closed=False,
-                 endDate="2027-01-15T08:05:00Z", feesEnabled=True)
+                 endDate="2027-01-15T08:05:00Z", feesEnabled=True, feeSchedule=dict(rate=".05", exponent=1))
         def fetch(url):
             if url.startswith("https://gamma-api.polymarket.com/events/slug/"):
                 return dict(slug=m["slug"], markets=[m])
@@ -279,7 +279,7 @@ class PaperTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 p.run_loop(self.db, once=False)
         self.assertEqual(output.call_count, 1)
-        self.assertEqual(output.call_args.args[0], "WAIT entry window")
+        self.assertEqual(output.call_args.args[0], "[wait] entry window")
 
     def test_pending_official_resolution_is_visible(self):
         self.buy()

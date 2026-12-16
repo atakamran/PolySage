@@ -6,6 +6,7 @@ requests and the standard library. It ignores .env and disables live execution.
     python run.py paper --once
     python run.py paper --probe
     python run.py paper
+    python run.py paper --assets btc,eth,sol,xrp
     python run.py paper --status
     python run.py paper --history
     python -m unittest test_paper
@@ -14,11 +15,18 @@ The default, trade and run commands share data/paper_v2/account.db, initialized
 once with $100 virtual cash. Preserve the directory. Missing DB inside it halts
 the runner. Ctrl+C stops it. Keep legacy balances and simulations separate.
 
-Experimental BTC 5m filter follows the favorite at 65–85 cents with strong
+BTC, ETH, SOL and XRP five-minute markets are monitored by default. Use
+`--assets btc` (or another comma-separated subset) to limit the selection.
+All four share the existing account, one open position and account-wide risk
+limits. An empty or unavailable book for one coin does not stop the others.
+
+The experimental 5m filter follows the favorite at 65–85 cents with strong
 bid depth and 30–90 seconds remaining. Both books required. Recheck depth
 after a modeled 500 ms delay. Five shares, one position, $5 daily loss and
-$10 drawdown limits including proposed exposure. See the BTC 5m fee rate
-at https://docs.polymarket.com/trading/fees. Official binary payouts only.
+$10 drawdown limits including proposed exposure. Explicit market fee metadata
+is required: BTC uses rate 0.05 and ETH/SOL/XRP use 0.01, with exponent 1,
+as documented at https://docs.polymarket.com/trading/fees. Unknown schedules
+skip entry. Official binary payouts only.
 Pending exposure is carried at cost. Reserved cash stays zero for synchronous
 all-or-none virtual fills. REST snapshots cannot prove execution or live P&L.
 
@@ -38,6 +46,11 @@ Use --probe to fetch both books without opening the account. The runner fetches
 both outcomes concurrently. On a timing failure it samples the public CLOB
 clock, discards the original quotes and requests a fresh pair. It still rejects
 stale data and wrong tokens. Restart older processes to load this change.
+The clock samples use a conservative upper time bound. They aim for 900 ms
+precision and accept bounds up to two seconds when the public endpoint's
+whole-second timestamps and network latency prevent tighter calibration.
+This does not extend the book freshness limit: uncertainty makes quotes age
+more conservatively. Failed calibration backs off for 15 seconds across coins.
 
 If the error still says the book timestamp is ahead of the local clock, synchronize
 Windows time. A stopped Windows Time service requires an Administrator
@@ -52,11 +65,17 @@ these checks remain enforced.
 
 During a run, `WAIT` explains which entry conditions are unmet, `HOLD` shows
 an open position, and `PAPER BUY` / `SETTLED` report simulated account activity.
-The account JSON prints at startup and when its values change. `NO TRADE`
+The previous timestamped color logger is restored: yellow waits/skips, red
+data failures, green paper buys, and cyan account/settlement/clock messages.
+Account totals print at startup and when their values change. `NO TRADE`
 identifies data failures separately, including the outcome and whether depth
 is empty or contains an invalid price, tick, or size. Empty books cannot fill.
 An unchanged $100 balance means no simulated order has filled; it does not
 indicate that the feed is idle. The experimental filter can skip whole markets.
+Plain-text logs are saved in `data/logs/paper_*.log`. Redirected output and
+`NO_COLOR` disable ANSI colors. `--status`, `--history`, and `--probe` retain
+their uncolored data output; `--probe` checks every selected coin without
+opening or modifying the account.
 
 ## Superseded V1 reference
 

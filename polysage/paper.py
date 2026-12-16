@@ -1,4 +1,4 @@
-"""Public-data-only BTC 5m paper experiment. No wallet, SDK or dotenv imports."""
+"""Public-data-only four-coin 5m paper experiment. No wallet or SDK imports."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -17,16 +17,23 @@ ROOT = Path(__file__).resolve().parents[1] / "data" / "paper_v2"
 UNIT = 1000000
 START = 100 * UNIT
 D = Decimal
+ASSETS = ("btc", "eth", "sol", "xrp")
 
 
 class BookTimingError(ValueError):
     """A quote was received outside its usable time window."""
 
 
+class NoLiquidityError(ValueError):
+    """A valid snapshot has no executable liquidity on one side."""
+
+
 class MarketClock:
     def __init__(self):
         self.offset = None
         self.synced = None
+        self.uncertainty = None
+        self.retry_after = 0
 
     def now(self):
         if self.offset is None:
@@ -36,6 +43,16 @@ class MarketClock:
     def sync(self):
         # Bound the exchange's whole-second timestamp by each request's
         # send and receive times. Use the upper bound for conservative ages.
+        if time.monotonic() < self.retry_after:
+            raise BookTimingError("Exchange clock calibration cooling down; retry shortly")
+        # Back off failed attempts, including transport errors, across coins.
+        self.retry_after = float("inf")
+        try:
+            self._sample()
+        finally:
+            self.retry_after = time.monotonic()+15 if self.retry_after else 0
+
+    def _sample(self):
         low, high = float("-inf"), float("inf")
         for attempt in range(5):
             before = time.monotonic()
@@ -47,12 +64,17 @@ class MarketClock:
             high = min(high, second + 1 - before)
             if low > high:
                 raise BookTimingError("Inconsistent exchange time samples")
-            if attempt and high-low <= .9:
+            # Aim for subsecond precision; a wider *conservative upper bound*
+            # remains safe within the unchanged 2s freshness budget. Never use
+            # the midpoint, which could make old quotes appear fresher.
+            if attempt and (high-low <= .9 or attempt == 4 and high-low <= 2):
                 self.offset = high
                 self.synced = received
+                self.uncertainty = high-low
+                self.retry_after = 0
                 return
-            time.sleep(.25)
-        raise BookTimingError("Exchange clock uncertainty exceeds 900 ms")
+            time.sleep((.1, .35, .65, .2, 0)[attempt])
+        raise BookTimingError(f"Exchange clock uncertainty {high-low:.3f}s exceeds 2s freshness budget")
 
 
 clock = MarketClock()
@@ -178,7 +200,7 @@ def book(token, after=0):
     levels = {}
     for key in ("asks", "bids"):
         if not b[key]:
-            raise ValueError(f"Empty {key} depth; no executable liquidity on this side")
+            raise NoLiquidityError(f"Empty {key} depth; no executable liquidity on this side")
         rows = []
         for row in b[key]:
             price, size = D(row["price"]), D(row["size"])
@@ -246,18 +268,23 @@ def winner_of(m, mapping):
     return list(mapping)[prices.index(1)]
 
 
-def observe():
+def observe(asset="btc"):
+    if asset not in ASSETS:
+        raise ValueError("Unsupported asset")
     start = int(clock.now()//300)*300
-    slug = f"btc-updown-5m-{start}"
+    slug = f"{asset}-updown-5m-{start}"
     m, tokens = market(slug)
     end = datetime.fromisoformat(m["endDate"].replace("Z", "+00:00")).timestamp()
     if end != start+300 or m["closed"] is not False or m["acceptingOrders"] is not True:
         raise ValueError("Inactive or inconsistent window")
-    schedule = m.get("feeSchedule") or {}
-    rate = D(str(schedule.get("rate", "0.05")))
-    if (m["feesEnabled"] is not True or rate != D(".05")
-            or schedule.get("exponent", 1) != 1):
-        raise ValueError("Unsupported BTC fee schedule")
+    schedule = m.get("feeSchedule")
+    if not isinstance(schedule, dict) or "rate" not in schedule or "exponent" not in schedule:
+        raise ValueError("Missing verified market fee schedule")
+    rate = D(str(schedule["rate"]))
+    expected_rate = D(".05") if asset == "btc" else D(".01")
+    if (m["feesEnabled"] is not True or rate != expected_rate
+            or schedule["exponent"] != 1):
+        raise ValueError(f"Unsupported {asset.upper()} fee schedule")
     with ThreadPoolExecutor(max_workers=2) as pool:
         pending = {side: pool.submit(book, token) for side, token in tokens.items()}
         quotes = {}
@@ -266,6 +293,8 @@ def observe():
                 quotes[side] = future.result()
             except BookTimingError as error:
                 raise BookTimingError(f"{side} book: {error}") from error
+            except NoLiquidityError as error:
+                raise NoLiquidityError(f"{side} book: {error}") from error
             except ValueError as error:
                 raise ValueError(f"{side} book: {error}") from error
     now = clock.now()
@@ -276,23 +305,26 @@ def observe():
     return slug, tokens, end, rate, quotes
 
 
-def snapshot():
+def snapshot(asset="btc"):
+    if time.monotonic() < clock.retry_after:
+        raise BookTimingError("Exchange clock calibration cooling down; retry shortly")
     if clock.synced is not None and time.monotonic()-clock.synced >= 60:
         clock.sync()
     try:
-        return observe()
+        return observe(asset)
     except BookTimingError:
         # Discard both quotes. Never reuse a rejected book after clock recovery.
         if clock.synced is None or time.monotonic()-clock.synced >= 15:
             clock.sync()
         else:
             time.sleep(.2)
-        return observe()
+        return observe(asset)
 
 
-def cycle(db):
+def cycle(db, asset="btc"):
     held = db.execute("select slug,side,token,expiry from orders where paid is null").fetchone()
-    if held:
+    held_asset = held[0].split("-", 1)[0] if held else None
+    if held and (held_asset == asset or held_asset not in ASSETS and asset == "btc"):
         if clock.now() >= held[3]:
             resolve(db, *held[:3])
             paid = db.execute("select paid from orders where slug=?", (held[0],)).fetchone()[0]
@@ -300,7 +332,7 @@ def cycle(db):
                 return f"SETTLED {held[0]}: official outcome; virtual payout ${paid/UNIT:.2f}"
             return f"WAIT {held[0]}: expired position pending official resolution"
         return f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry"
-    slug, tokens, end, rate, quotes = snapshot()
+    slug, tokens, end, rate, quotes = snapshot(asset)
     now = clock.now()
     with db:
         record(db, slug, "snapshot", quotes=quotes)
@@ -313,6 +345,8 @@ def cycle(db):
     q = quotes[side]
     context = f"{slug}: {end-now:.0f}s left; {side} ask={q['ask']}"
     reasons = []
+    if held:
+        reasons.append(f"shared account exposure already held by {held_asset.upper()}")
     if not 30 <= end-now <= 90:
         reasons.append("entry window requires 30-90s remaining")
     if not D(".65") <= q["ask"] <= D(".85"):
@@ -368,17 +402,32 @@ def main(args):
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--probe", action="store_true", help="read public books without writing to the account")
+    parser.add_argument("--assets", default=",".join(ASSETS), help="comma-separated subset of btc,eth,sol,xrp")
     opts = parser.parse_args(args)
+    assets = tuple(dict.fromkeys(value.strip().lower() for value in opts.assets.split(",")))
+    if not assets or any(asset not in ASSETS for asset in assets):
+        parser.error("--assets must contain btc,eth,sol,xrp or a subset")
     if opts.probe:
-        try:
-            slug, _, end, _, quotes = snapshot()
-            print(json.dumps(dict(slug=slug, remaining=end-clock.now(), quotes=quotes), default=str))
-            return 0
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
-            print("Probe failed", error)
-            return 2
+        failed = False
+        for asset in assets:
+            try:
+                slug, _, end, rate, quotes = snapshot(asset)
+                print(json.dumps(dict(asset=asset, slug=slug, remaining=end-clock.now(),
+                                      fee_rate=rate, clock_uncertainty=clock.uncertainty, quotes=quotes), default=str))
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+                print(json.dumps(dict(asset=asset, error=str(error))))
+                failed = True
+        return 2 if failed else 0
     db = account()
-    print(json.dumps(summary(db)), flush=True)
+    if opts.history or opts.status:
+        print(json.dumps(summary(db)), flush=True)
+    else:
+        from .logx import init_logging
+        path = init_logging(mode="paper")
+        print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | shared persistent $100 paper account")
+        if path:
+            print(f"[log] {path}")
+        print(account_line(summary(db)), flush=True)
     if opts.history:
         for row in db.execute("select * from events order by rowid"):
             print(*row)
@@ -395,27 +444,54 @@ def main(args):
               "Use --probe for a read-only market check.")
         return 1
     try:
-        return run_loop(db, opts.once)
+        return run_loop(db, opts.once, assets)
     finally:
         guard.close()
         db.close()
 
 
-def run_loop(db, once):
+def account_line(state):
+    return (f"[account] cash ${state['cash']:.2f} | equity at cost ${state['equity_at_cost']:.2f} | "
+            f"pending ${state['unsettled_cost']:.2f} | P&L ${state['realized']:+.2f} | "
+            f"fees ${state['fees']:.2f} | W/L {state['wins']}/{state['losses']}")
+
+
+def status_line(message):
+    for tag in ("PAPER BUY", "NO TRADE", "WAIT", "HOLD", "SETTLED", "CANCEL", "SKIP"):
+        if message.startswith(tag+" "):
+            return f"[{tag.lower()}] {message[len(tag)+1:]}"
+    return f"[status] {message}"
+
+
+def run_loop(db, once, assets=ASSETS):
     last_summary = summary(db)
     while True:
-        try:
-            decision = cycle(db)
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
-            print("NO TRADE", error, flush=True)
-            if once:
-                return 2
-        else:
-            print(decision, flush=True)
+        failed = False
+        work_assets = list(assets)
+        held = db.execute("select slug from orders where paid is null").fetchone()
+        if held:
+            held_asset = held[0].split("-", 1)[0]
+            if held_asset in ASSETS and held_asset not in work_assets:
+                # Changing the watch list must never orphan an existing position.
+                work_assets.insert(0, held_asset)
+        for asset in work_assets:
+            try:
+                previous_sync = clock.synced
+                decision = cycle(db, asset)
+                if clock.synced != previous_sync:
+                    print(f"[clock] exchange time calibrated; conservative uncertainty {clock.uncertainty:.3f}s", flush=True)
+            except NoLiquidityError as error:
+                print(f"[skip] {asset.upper()} | {error}", flush=True)
+                failed = True
+            except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+                print(f"[no trade] {asset.upper()} | {error}", flush=True)
+                failed = True
+            else:
+                print(status_line(decision), flush=True)
             state = summary(db)
-            if once or state != last_summary:
-                print(json.dumps(state), flush=True)
+            if state != last_summary:
+                print(account_line(state), flush=True)
             last_summary = state
         if once:
-            return 0
+            return 2 if failed else 0
         time.sleep(5)
