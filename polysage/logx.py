@@ -18,6 +18,7 @@ import builtins
 import os
 import re
 import sys
+import threading
 from datetime import datetime, timezone
 
 _RESET = "\x1b[0m"
@@ -61,6 +62,7 @@ _KEYWORDS = [
 _installed = False
 _use_colour = False
 _log_fh = None
+_output_lock = threading.RLock()
 _SEP = "|"  # gutter between tag and message; upgraded to "│" when supported
 
 
@@ -153,13 +155,14 @@ def _wrapped_print(*args, sep=" ", end="\n", file=None, flush=False):
         msg = msg[1:]
 
     term, plain = _format(msg)
-    _ORIG_PRINT(lead + term, end=end, file=sys.stdout, flush=flush)
-    if _log_fh is not None:
-        try:
-            _log_fh.write(lead + plain + end)
-            _log_fh.flush()
-        except Exception:
-            pass
+    with _output_lock:
+        _ORIG_PRINT(lead + term, end=end, file=sys.stdout, flush=flush)
+        if _log_fh is not None:
+            try:
+                _log_fh.write(lead + plain + end)
+                _log_fh.flush()
+            except Exception:
+                pass
 
 
 _ORIG_PRINT = builtins.print

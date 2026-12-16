@@ -50,7 +50,8 @@ class RecoveryTests(unittest.TestCase):
                       acceptingOrders=True, feesEnabled=True, feeSchedule=dict(rate=".05", exponent=1))
         with patch.object(p.clock, "now", return_value=1800000240), \
                 patch.object(p, "market", return_value=(market, {"UP": "1", "DOWN": "2"})), \
-                patch.object(p, "book", side_effect=p.BookTimingError("stale")):
+                patch.object(p, "get", return_value=[{'asset_id': '1'}, {'asset_id': '2'}]), \
+                patch.object(p, "parse_book", side_effect=p.BookTimingError("stale")):
             with self.assertRaisesRegex(p.BookTimingError, "UP book: stale"):
                 p.observe()
 
@@ -208,9 +209,11 @@ class PaperTests(unittest.TestCase):
         m = dict(slug=f"btc-updown-5m-{start}", outcomes=["Down","Up"],
                  clobTokenIds=["22","11"], acceptingOrders=True, closed=False,
                  endDate="2027-01-15T08:05:00Z", feesEnabled=True, feeSchedule=dict(rate=".05", exponent=1))
-        def fetch(url):
+        def fetch(url, *, book_tokens=None):
             if url.startswith("https://gamma-api.polymarket.com/events/slug/"):
                 return dict(slug=m["slug"], markets=[m])
+            if book_tokens is not None:
+                return [fetch('https://clob.polymarket.com/book?token_id='+token) for token in book_tokens]
             self.assertTrue(url.startswith("https://clob.polymarket.com/book?token_id="))
             token = url.split("=")[1]
             up = token == "11"

@@ -1,18 +1,21 @@
 """Public-data-only four-coin 5m paper experiment. No wallet or SDK imports."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import sqlite3
 import ssl
+import threading
 import time
 import uuid
 from datetime import datetime
+from contextlib import closing, contextmanager
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from .fusion import Fusion, choose as fusion_choice
+from .public_http import urlopen
 
 ROOT = Path(__file__).resolve().parents[1] / "data" / "paper_v2"
 UNIT = 1000000
@@ -135,7 +138,7 @@ def summary(db):
                 win_rate=wins/(wins+losses) if wins+losses else None)
 
 
-def get(url):
+def get(url, *, book_tokens=None):
     """Fetch public JSON; retry transient transport failures, never HTTP denials."""
     parts = urlsplit(url)
     endpoint = f"{parts.hostname}{parts.path}"
@@ -144,6 +147,12 @@ def get(url):
         "Accept": "application/json",
         "Cache-Control": "no-cache",
     })
+    if book_tokens is not None:
+        # Public read-only batch query; never allow this transport to post orders.
+        if url != 'https://clob.polymarket.com/books':
+            raise ValueError('POST is restricted to public book queries')
+        request.data = json.dumps([dict(token_id=t) for t in book_tokens]).encode()
+        request.add_header('Content-Type', 'application/json')
     for attempt in range(2):
         try:
             with urlopen(request, timeout=15) as response:
@@ -184,6 +193,26 @@ def market(slug):
 
 def book(token, after=0):
     b = get("https://clob.polymarket.com/book?token_id=" + token)
+    return parse_book(b, token, after)
+
+
+def books(tokens):
+    rows = get('https://clob.polymarket.com/books', book_tokens=list(tokens.values()))
+    if not isinstance(rows, list) or len(rows) != len(tokens):
+        raise ValueError('Incomplete batch book response')
+    by_token = {str(row['asset_id']): row for row in rows}
+    if len(by_token) != len(rows) or set(by_token) != set(tokens.values()):
+        raise ValueError('Batch book token mismatch or duplicate')
+    quotes = {}
+    for side, token in tokens.items():
+        try:
+            quotes[side] = parse_book(by_token[token], token)
+        except ValueError as error:
+            raise type(error)(f'{side} book: {error}') from error
+    return quotes
+
+
+def parse_book(b, token, after=0):
     ts = int(b["timestamp"]) / 1000
     if str(b["asset_id"]) != token:
         raise ValueError("Book token mismatch; refusing another outcome's quotes")
@@ -291,25 +320,13 @@ def observe(asset="btc", *, prediction=None):
     if (m["feesEnabled"] is not True or rate != expected_rate
             or schedule["exponent"] != 1):
         raise ValueError(f"Unsupported {asset.upper()} fee schedule")
-    with ThreadPoolExecutor(max_workers=3 if prediction else 2) as pool:
-        # Metadata requests must finish before these observations start, or the
-        # predictor can already be stale when the corresponding books arrive.
-        model = pool.submit(prediction) if prediction else None
-        pending = {side: pool.submit(book, token) for side, token in tokens.items()}
-        quotes = {}
-        for side, future in pending.items():
-            try:
-                quotes[side] = future.result()
-            except BookTimingError as error:
-                raise BookTimingError(f"{side} book: {error}") from error
-            except NoLiquidityError as error:
-                raise NoLiquidityError(f"{side} book: {error}") from error
-            except ValueError as error:
-                raise ValueError(f"{side} book: {error}") from error
-        info = model.result() if model else None
+    # Slow predictor I/O must finish before the short-lived execution quotes.
+    # A single public batch read avoids waiting on a second HTTP connection.
+    info = prediction() if prediction else None
+    quotes = books(tokens)
     now = clock.now()
     if any(now-q["ts"] > 2 for q in quotes.values()):
-        raise BookTimingError("First book expired while waiting for the other outcome")
+        raise BookTimingError("Batch books expired before decision")
     if now >= end:
         raise BookTimingError("Market expired during snapshot")
     result = slug, tokens, end, rate, quotes
@@ -348,17 +365,14 @@ def cycle(db, asset="btc", strategy="momentum"):
         return f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry"
     info = None
     if strategy == "oracle_fusion":
-        if clock.synced is None:
+        if clock.synced is None or time.monotonic()-clock.synced >= 60:
             clock.sync()
-        calibration = clock.synced
         # Warm immutable window metadata before acquiring fast-changing data.
         fusion_engine.reference(asset, int(clock.now()//300)*300, get)
         slug, tokens, end, rate, quotes, info = snapshot(asset, prediction=lambda:
             fusion_engine.prepare(asset, clock.now, get, clock.uncertainty))
-        if clock.synced != calibration:
-            # Include clock recovery during any repeated book acquisition: a
-            # changed clock invalidates the prediction's closed-candle cutoff.
-            return f"WAIT {slug}: clock changed during predictor warmup; acquiring a new observation next cycle"
+        # snapshot reruns the prediction as well as both books after clock
+        # recovery, so the returned observation already uses the new clock.
     else:
         slug, tokens, end, rate, quotes = snapshot(asset)
     now = clock.now()
@@ -526,20 +540,92 @@ def main(args):
 
 
 def account_line(state):
-    return (f"[account] cash ${state['cash']:.2f} | equity at cost ${state['equity_at_cost']:.2f} | "
-            f"pending ${state['unsettled_cost']:.2f} | P&L ${state['realized']:+.2f} | "
-            f"fees ${state['fees']:.2f} | W/L {state['wins']}/{state['losses']}")
+    return (f"[account] cash ${state['cash']:.2f} | held ${state['unsettled_cost']:.2f} | "
+            f"P&L ${state['realized']:+.2f} | fees ${state['fees']:.4f} | W/L {state['wins']}/{state['losses']}")
+
+
+@contextmanager
+def account_heartbeat(db, interval=30):
+    # Keep the single writer on the trading thread. Slow public requests must
+    # not prevent a periodic account report, and the reporter cannot trade.
+    path = Path(db.execute('pragma database_list').fetchone()[2])
+    stop = threading.Event()
+    def report():
+        try:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=1)) as reader:
+                deadline = time.monotonic()+interval
+                while not stop.wait(max(0, deadline-time.monotonic())):
+                    try:
+                        print(account_line(summary(reader)), flush=True)
+                    except sqlite3.Error:
+                        print('[warn] Account report unavailable; retrying next interval', flush=True)
+                    deadline = max(deadline+interval, time.monotonic()+.001)
+        except sqlite3.Error:
+            print('[warn] Account reporter could not open the saved ledger', flush=True)
+    worker = threading.Thread(target=report, name='paper-account-log', daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=2)
+
+
+def compact_decision(body):
+    match = re.match(r'(btc|eth|sol|xrp)-updown-5m-\d+:\s*(.*)', body, re.I)
+    if not match:
+        return body
+    asset, detail = match[1].upper(), match[2]
+    held = re.search(r'shared account exposure already held by (\w+)', detail)
+    if held:
+        return f'{asset} | position held: {held[1]}'
+    if 'expired position pending official resolution' in detail:
+        return f'{asset} | awaiting official settlement'
+    if 'official outcome; virtual payout' in detail:
+        return f"{asset} | official payout {detail.rsplit(' ', 1)[-1]}"
+    if 'fusion P(up)=' not in detail:
+        return f'{asset} | {detail}'
+    fields = [asset]
+    remaining = re.search(r'(\d+)s left', detail)
+    ask = re.search(r'(UP|DOWN) ask=([\d.]+)', detail)
+    edge = re.search(r'estimated net edge=([+-]?[\d.]+)', detail)
+    if remaining:
+        fields.append(remaining[1]+'s')
+    if ask:
+        fields.append(f'{ask[1]} {ask[2]}')
+    if edge:
+        fields.append(f'edge {edge[1]}')
+    reasons = []
+    for text, label in (('entry window requires', 'outside entry window'),
+                        ('fusion price range', 'price outside range'),
+                        ('< 0.040', 'edge too low'),
+                        ('observed ask depth', 'insufficient ask depth'),
+                        ('predictor age', 'predictor stale')):
+        if text in detail:
+            reasons.append(label)
+    if reasons:
+        fields.append(reasons[0])
+    else:
+        # Preserve unexpected refusal reasons instead of losing diagnostics.
+        fields.append(detail.split(';')[-1].strip())
+    return ' | '.join(fields)
 
 
 def status_line(message):
     for tag in ("PAPER BUY", "NO TRADE", "WAIT", "HOLD", "SETTLED", "CANCEL", "SKIP"):
         if message.startswith(tag+" "):
-            return f"[{tag.lower()}] {message[len(tag)+1:]}"
+            return f"[{tag.lower()}] {compact_decision(message[len(tag)+1:])}"
     return f"[status] {message}"
 
 
 def run_loop(db, once, assets=ASSETS, strategy="oracle_fusion"):
-    last_summary = summary(db)
+    if once:
+        return _run_cycles(db, once, assets, strategy)
+    with account_heartbeat(db):
+        return _run_cycles(db, once, assets, strategy)
+
+
+def _run_cycles(db, once, assets, strategy):
     while True:
         failed = False
         work_assets = list(assets)
@@ -563,10 +649,6 @@ def run_loop(db, once, assets=ASSETS, strategy="oracle_fusion"):
                 failed = True
             else:
                 print(status_line(decision), flush=True)
-            state = summary(db)
-            if state != last_summary:
-                print(account_line(state), flush=True)
-            last_summary = state
         if once:
             return 2 if failed else 0
         time.sleep(5)

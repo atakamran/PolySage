@@ -1,6 +1,5 @@
 import math
 import tempfile
-import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -56,6 +55,39 @@ class FusionTests(unittest.TestCase):
                        if row[0] >= (self.start+240)*1000)
         self.assertAlmostEqual(info['expected_twap'], (observed+30*info['current_proxy'])/60)
 
+    def test_prepare_uses_received_closed_candles_without_freezing_at_request_start(self):
+        instant = [self.start+120.5]
+        rows = self.candles(self.start+124)
+        def fetch(url):
+            instant[0] += 3
+            return rows
+        engine = f.Fusion()
+        with patch.object(engine, 'reference', return_value=100):
+            info = engine.prepare('eth', lambda: instant[0], fetch, uncertainty=.5)
+        self.assertEqual(info['asof'], self.start+123)
+        self.assertLessEqual(info['asof'], instant[0]-.5)
+
+    def test_prepare_rejects_window_rollover_during_candle_request(self):
+        instant = [self.start+299]
+        def fetch(url):
+            instant[0] += 3
+            return self.candles(self.start+300)
+        with patch.object(f.Fusion, 'reference', return_value=100):
+            with self.assertRaisesRegex(ValueError, 'window changed'):
+                f.Fusion().prepare('eth', lambda: instant[0], fetch)
+
+    def test_delayed_response_cannot_turn_forming_last_candle_into_closed_data(self):
+        instant = [self.start+120.5]
+        # Server serialized the final candle while second 121 was still open;
+        # by receipt even its nominal close time is earlier than our cutoff.
+        rows = self.candles(self.start+122)
+        def fetch(url):
+            instant[0] += 3
+            return rows
+        with patch.object(f.Fusion, 'reference', return_value=100):
+            info = f.Fusion().prepare('eth', lambda: instant[0], fetch, uncertainty=.5)
+        self.assertEqual(info['asof'], self.start+121)
+
     def test_fee_is_not_double_counted_as_spread(self):
         quote = dict(ask=p.D('.60'), size=p.D(5), bid=p.D('.59'), support=p.D(1))
         other = dict(ask=p.D('.41'), size=p.D(5), bid=p.D('.40'), support=p.D(1))
@@ -69,6 +101,21 @@ class FusionTests(unittest.TestCase):
                                  now=self.start+180, rate=p.D('.05'))
         self.assertIsNone(pick)
         self.assertTrue(reasons)
+
+    def test_discounted_low_probability_paper_candidate_uses_net_edge(self):
+        quotes = {'UP': dict(ask=p.D('.88'), size=p.D(5)),
+                  'DOWN': dict(ask=p.D('.13'), size=p.D(5))}
+        info = dict(p_up=.78, asof=self.start+180, calibrated=False)
+        pick, reasons = f.choose(info, quotes, end=self.start+300,
+                                 now=self.start+180, rate=p.D('.01'))
+        self.assertEqual(pick, 'DOWN')
+        self.assertEqual(reasons, [])
+        # Low confidence alone is no bar, but negative edge still is.
+        info['p_up'] = .87
+        pick, reasons = f.choose(info, quotes, end=self.start+300,
+                                 now=self.start+180, rate=p.D('.01'))
+        self.assertIsNone(pick)
+        self.assertTrue(any('net edge' in reason for reason in reasons))
 
     def test_reference_requires_current_market_rule_and_positive_open(self):
         engine = f.Fusion()
@@ -119,40 +166,54 @@ class ResolutionV2Tests(unittest.TestCase):
 
 
 class FusionRunnerTests(unittest.TestCase):
-    def test_prediction_and_books_start_together_after_market_metadata(self):
+    def test_predictor_finishes_after_metadata_before_execution_books(self):
         now=1800000120
-        barrier=threading.Barrier(3,timeout=2)
         order=[]
         def metadata(slug):
             order.append('market')
             return dict(endDate=f.datetime.fromtimestamp(now+180,f.timezone.utc).isoformat(),closed=False,acceptingOrders=True,
                         feesEnabled=True,feeSchedule=dict(rate='.01',exponent=1)), {'UP':'1','DOWN':'2'}
-        def observed(token):
-            barrier.wait()
-            return dict(ts=now,ask=p.D('.60'),bid=p.D('.59'),size=p.D(5),support=p.D(1))
+        def observed(tokens):
+            self.assertEqual(order, ['market', 'prediction'])
+            return {side: dict(ts=now,ask=p.D('.60'),bid=p.D('.59'),size=p.D(5),support=p.D(1))
+                    for side in tokens}
         def prediction():
             self.assertEqual(order,['market'])
-            barrier.wait()
+            order.append('prediction')
             return dict(asof=now,p_up=.8)
         with patch.object(p.clock,'now',return_value=now), patch.object(p,'market',side_effect=metadata), \
-                patch.object(p,'book',side_effect=observed):
+                patch.object(p,'books',side_effect=observed):
             result=p.observe('eth',prediction=prediction)
         self.assertEqual(result[-1]['p_up'],.8)
 
-    def test_book_recovery_cannot_reuse_prediction_across_clock_change(self):
+    def test_clock_recovery_recomputes_prediction_and_can_fill_same_cycle(self):
         with tempfile.TemporaryDirectory() as folder, closing(p.account(Path(folder)/'account')) as db:
             now=1800000120
-            def snapshot(asset, **kwargs):
-                p.clock.synced=2  # snapshot performed clock recovery
-                quotes={side:dict(ts=now,ask=p.D('.60'),bid=p.D('.59'),size=p.D(5),support=p.D(1))
-                        for side in ('UP','DOWN')}
-                return ('eth-updown-5m-1800000000', {'UP':'1','DOWN':'2'},now+180,p.D('.01'),quotes,
-                        dict(slug='eth-updown-5m-1800000000',p_up=.8,asof=now,reference=100))
-            with patch.object(p.clock,'synced',1), patch.object(p.clock,'now',return_value=now), \
-                    patch.object(p,'snapshot',side_effect=snapshot), patch.object(p,'fusion_engine'):
+            quotes={'UP':dict(ts=now,ask=p.D('.60'),bid=p.D('.59'),size=p.D(5),support=p.D(1)),
+                    'DOWN':dict(ts=now,ask=p.D('.41'),bid=p.D('.40'),size=p.D(5),support=p.D(1))}
+            predictions=[]
+            info=dict(slug='eth-updown-5m-1800000000',p_up=.8,asof=now,reference=100)
+            def observe(asset, *, prediction):
+                result=prediction()
+                if len(predictions)==1:
+                    raise p.BookTimingError('stale first acquisition')
+                return info['slug'], {'UP':'1','DOWN':'2'}, now+180, p.D('.01'), quotes, result
+            def predict(*args):
+                predictions.append(p.clock.synced)
+                return dict(info)
+            def sync():
+                p.clock.synced=p.time.monotonic()
+            with patch.object(p.clock,'synced',p.time.monotonic()-20), \
+                    patch.object(p.clock,'now',return_value=now), patch.object(p.clock,'sync',side_effect=sync), \
+                    patch.object(p,'observe',side_effect=observe), patch.object(p,'fusion_engine') as engine, \
+                    patch.object(p.time,'sleep'), \
+                    patch.object(p,'book',return_value=dict(ts=now+1,ask=p.D('.60'),size=p.D(5))):
+                engine.prepare.side_effect=predict
                 result=p.cycle(db,'eth',strategy='oracle_fusion')
-            self.assertIn('clock changed', result)
-            self.assertEqual(db.execute('select count(*) from orders').fetchone()[0],0)
+            self.assertIn('PAPER BUY',result)
+            self.assertEqual(len(predictions),2)
+            self.assertNotEqual(predictions[0],predictions[1])
+            self.assertEqual(db.execute('select count(*) from orders').fetchone()[0],1)
 
     def test_explicit_oracle_fusion_probe_needs_no_wallet_or_account(self):
         with patch.object(p, 'snapshot', return_value=('slug', {}, 1800000300, p.D('.01'), {})), \

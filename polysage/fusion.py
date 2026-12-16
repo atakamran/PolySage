@@ -11,7 +11,7 @@ from statistics import NormalDist
 from urllib.parse import urlencode
 
 D = Decimal
-VERSION = "oracle_fusion_twap_proxy_v1"
+VERSION = "oracle_fusion_twap_proxy_v2"
 
 
 def future_variance_seconds(remaining):
@@ -93,8 +93,6 @@ def choose(info, quotes, *, end, now, rate):
             reasons.append("fusion entry window requires 20-240s remaining")
         if not D('.12') <= q['ask'] <= D('.88'):
             reasons.append("fusion price range is 0.12-0.88")
-        if probability < .58:
-            reasons.append(f"uncalibrated model p={probability:.3f} < 0.58")
         if edge < .04:
             reasons.append(f"estimated net edge {edge:+.3f} < 0.040")
         if q['size'] < 5:
@@ -152,10 +150,19 @@ class Fusion:
         instant = current_time()
         if int(instant//300)*300 != start:
             raise ValueError("Reference window changed during warmup")
-        cutoff = instant-(uncertainty or 0)
         query = urlencode(dict(symbol=asset.upper()+'USDT', interval='1s',
-                               startTime=(start-180)*1000, endTime=int(cutoff*1000)-1, limit=1000))
+                               startTime=(start-180)*1000, limit=1000))
         rows = fetch("https://data-api.binance.vision/api/v3/klines?"+query)
-        result = forecast(rows, start=start, end=start+300, now=cutoff, reference=reference)
+        received = current_time()
+        if int(received//300)*300 != start:
+            raise ValueError("Reference window changed during candle acquisition")
+        # Use the latest received closed candles, not a cutoff frozen before
+        # network latency elapsed. The lower clock bound still excludes every
+        # unfinished/future candle at the time the data becomes available.
+        cutoff = received-(uncertainty or 0)
+        # The latest REST candle can have been serialized while still forming,
+        # even if its scheduled close has passed by receipt. Drop it always;
+        # only earlier candles are demonstrably closed at server observation.
+        result = forecast(rows[:-1], start=start, end=start+300, now=cutoff, reference=reference)
         result['slug'] = f"{asset}-updown-5m-{start}"
         return result

@@ -1,7 +1,82 @@
 # PolySage V2 paper research
 
-Use Python 3.11+ in the repository root. The paper CLI uses only public GET
-requests and the standard library. It ignores .env and disables live execution.
+Use Python 3.11+ in the repository root. The paper CLI uses public read-only
+requests, including POST /books for batch market data. The requests library
+(already in requirements.txt) reuses TLS connections across polling cycles.
+It ignores .env and disables live execution.
+
+To start all four coins in PowerShell:
+
+```powershell
+cd C:\Users\Kamran\Documents\GitHub\PolySage
+python -u run.py paper --strategy oracle_fusion --assets btc,eth,sol,xrp
+```
+
+Leave that terminal open. Stop with **Ctrl+C**. No background process is
+required. Run these checks from another terminal in the same directory:
+
+```powershell
+python run.py paper --status
+python run.py paper --probe --assets btc,eth,sol,xrp
+python -W error -m unittest discover -q
+```
+
+`--status` reads the saved account. `--probe` checks current market metadata,
+verified fees and both executable books for each coin without trading or
+opening the account. The tests also check each coin's UP and DOWN paper fill,
+fee accounting, restart and official-settlement handling with controlled data.
+Live market conditions can still fail a probe: read the per-coin error instead
+of assuming that all four passed. `WAIT` for insufficient estimated edge,
+another held position or official resolution is an expected strategy state.
+One shared position is allowed across all four coins. Stopping preserves it;
+restarting resumes settlement checks. Preserve `data/paper_v2/account.db`.
+
+Console logs keep the existing `HH:MM | status | message` layout, colors and
+per-cycle frequency. Messages use the coin name instead of the full market slug,
+and omit repeated reference/model explanations. Prices, estimated edge and the
+primary wait reason stay visible. Full snapshot/prediction metadata, including
+uncalibrated proxy probabilities, stays in the ledger.
+The account prints at startup and every 30 seconds, including when unchanged
+or when the trading loop is blocked on network I/O. A separate read-only SQLite
+connection handles reporting and stops with the runner. `--once` does not start
+the periodic reporter. Colors remain disabled for redirected output/NO_COLOR.
+
+```text
+22:20 |      wait | BTC | 240s | DOWN 0.16 | edge +0.001 | edge too low
+22:20 |      wait | ETH | position held: XRP
+22:20 |      wait | XRP | awaiting official settlement
+22:20 |   account | cash $95.74 | held $4.26 | P&L $+0.00 | fees $0.0064 | W/L 0/0
+```
+
+### Paper versus future live execution
+
+This V2 runner is paper-only. It ignores `.env`, `run.py` routes `trade` and
+`run` to paper, and the legacy `Executor` explicitly rejects live mode pending
+fill reconciliation. Changing `MODE=live` does not enable this runner.
+
+Books, published opening references and fee schedules are real public data.
+The probability is a Binance-based experimental proxy. Five-share fills are
+local all-or-none simulations at observed asks after a minimum 500 ms delay:
+there is no signed order, exchange acknowledgement, real liquidity reservation,
+partial fill, failed onchain settlement or actual redemption. Official market
+outcomes trigger virtual payouts, and pending exposure is carried at cost.
+These checks test accounting/execution logic, not live fill rates or profits.
+
+Future live integration needs an execution adapter for this same strategy/risk
+path, a current supported SDK/protocol and market identifiers, a funded eligible
+account with signer/authentication/approvals, and an explicit FOK/FAK policy.
+It must persist order intent before submission, reconcile order/trade IDs,
+actual quantities/prices/fees and confirmed/failed settlement, recover after
+timeouts/restarts without duplicate orders, and verify real balances, exposure,
+redemption and account loss limits. Measure actual latency/slippage and calibrate
+the strategy on independent outcomes before treating paper expectancy as real.
+
+Official references: [Trading setup](https://docs.polymarket.com/trading/overview),
+[FOK/FAK execution](https://docs.polymarket.com/trading/place-orders),
+[trade reconciliation](https://docs.polymarket.com/trading/realtime-order-updates),
+and [geographic eligibility](https://docs.polymarket.com/api-reference/geoblock).
+The latter currently lists Iran as completely blocked; successful public-data
+reads do not establish eligibility to place real orders.
 
     python run.py paper --once
     python run.py paper --probe
@@ -29,7 +104,7 @@ market rules rather than a discovery-time spot reference.
 | --- | --- | --- |
 | Time remaining | 20–240 seconds | 30–90 seconds |
 | Ask range | 0.12–0.88 | 0.65–0.85 |
-| Signal | Uncalibrated model p >= 0.58 and estimated net edge >= 0.04 after entry fee | Best bid support >= twice best ask depth |
+| Signal | Estimated model edge >= 0.04 after entry fee; no separate win-probability floor | Best bid support >= twice best ask depth |
 | Observed ask depth | At least 5 shares | At least 10 shares |
 
 Fusion fetches the published opening price from Polymarket's website API and
@@ -44,11 +119,17 @@ exchange/oracle basis within each market. These assumptions and probabilities
 are uncalibrated. Binance data is a predictor proxy, never an official oracle
 observation or a settlement fallback. The actual authenticated Chainlink feed
 is not connected. No strategy is proven best or profitable by this change.
+The paper strategy can sample low-probability outcomes when their ask is low
+enough to meet the estimated-edge requirement. This increases outcome variance;
+the edge is an unvalidated model estimate, not a measured trading advantage.
 Predictions, model version, reference and source are stored with decision events.
-The runner warms the window reference first, then acquires the predictor and
-both books concurrently after market metadata validation. Predictor age must
-remain within five seconds and book age within two seconds; clock recovery
-during acquisition discards the prediction.
+The runner warms the window reference first, validates market metadata, finishes
+the predictor, then fetches both books in one public batch request. Slow
+predictor work cannot age the books while they wait. Predictor age must remain
+within five seconds and book age within two seconds. Clock recovery reacquires
+the prediction and books together and can proceed in the same cycle.
+The predictor requests the latest available candles, excludes the final bar
+because it may still be forming, and applies a conservative response-time cutoff.
 
 Both books are required. Positions are held for official settlement; legacy
 managed exits are not enabled in this implementation. Recheck depth
@@ -79,9 +160,10 @@ still fail the existing freshness checks. Restart the runner to load code change
 
     python run.py paper
 
-Use --probe to fetch both books without opening the account. The runner fetches
-both outcomes concurrently. On a timing failure it samples the public CLOB
-clock, discards the original quotes and requests a fresh pair. It still rejects
+Use --probe to fetch both books without opening the account. The runner uses
+the public batch order-book endpoint for both outcomes. On a timing failure it
+samples the public CLOB clock, discards the original observation and requests a
+fresh prediction and pair. It still rejects
 stale data and wrong tokens. Restart older processes to load this change.
 The clock samples use a conservative upper time bound. They aim for 900 ms
 precision and accept bounds up to two seconds when the public endpoint's

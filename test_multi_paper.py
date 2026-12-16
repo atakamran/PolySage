@@ -23,7 +23,7 @@ class MultiPaperTests(unittest.TestCase):
             quote = dict(ts=now)
             with self.subTest(asset=asset), patch.object(p.clock, "now", return_value=now), \
                     patch.object(p, "market", return_value=(m, {"UP": "1", "DOWN": "2"})) as market, \
-                    patch.object(p, "book", return_value=quote):
+                    patch.object(p, "books", return_value={'UP': quote, 'DOWN': quote}):
                 result = p.observe(asset)
                 market.assert_called_once_with(f"{asset}-updown-5m-1800000000")
                 self.assertEqual(result[3], p.D(rate))
