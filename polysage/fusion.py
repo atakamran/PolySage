@@ -160,12 +160,22 @@ def confirmed_favorite(info, quotes, *, end, now, rate):
         probability = 1-probability
     edge = probability-ask-fee_at(ask,rate)/SHARES
     reasons = []
-    if q["bid"] < FAVORITE_MIN or ask > D(".95"):
-        reasons.append("favorite requires bid >= 0.80 and ask <= 0.95")
-    if not 0 < ask-q["bid"] <= D(".01") or q["size"] < FAVORITE_DEPTH:
-        reasons.append("favorite needs spread <= 0.01 and 10 shares")
-    if probability < D(".90") or edge < D(".04"):
-        reasons.append(f"proxy p={probability:.3f}, estimated net edge={edge:+.3f} below favorite criteria")
+    if q["bid"] < FAVORITE_MIN:
+        reasons.append(f"favorite bid {q['bid']} < 0.80")
+    if ask > D(".95"):
+        reasons.append(f"favorite ask {ask} > 0.95")
+    spread = ask-q["bid"]
+    if not 0 < spread <= D(".01"):
+        reasons.append(f"favorite spread {spread} outside (0, 0.01]")
+    if q["size"] < FAVORITE_DEPTH:
+        reasons.append(f"favorite depth {q['size']} < 10 shares")
+    if probability < D(".90"):
+        reasons.append(f"proxy p={probability:.3f} < 0.900")
+    if edge < D(".04"):
+        reasons.append(f"estimated net edge {edge:+.3f} < 0.040")
+    if reasons:
+        reasons.insert(0, f"confirmed favorite: {side} ask={ask}; proxy p={probability:.3f}; "
+                          f"estimated net edge={edge:+.3f}")
     return (None if reasons else side), reasons
 
 

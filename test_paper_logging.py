@@ -9,6 +9,16 @@ from polysage import paper as p
 
 
 class CompactDecisionTests(unittest.TestCase):
+    def test_favorite_window_wait_explains_opening_and_closing(self):
+        for remaining, expected in ((93, 'entry opens in 3s'),
+                                    (59, 'entry closed')):
+            message = (f'WAIT eth-updown-5m-1797447000: {remaining}s left; fusion P(up)=0.944; '
+                       'favorite entry window requires 60-90s remaining')
+            with self.subTest(remaining=remaining):
+                line = p.status_line(message)
+                self.assertIn(expected, line)
+                self.assertIn('60-90s', line)
+
     def test_wait_keeps_coin_signal_and_reason_without_long_market_metadata(self):
         message = ('WAIT btc-updown-5m-1797447000: 240s left; fusion P(up)=0.838 '
                    '[uncalibrated proxy]; PTB=43350.056542; DOWN ask=0.16; model p=0.162; '

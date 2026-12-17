@@ -53,6 +53,50 @@ class FavoriteTests(unittest.TestCase):
         for fn in (fusion.confirmed_favorite,fusion.favorite_entry):
             self.assertIsNone(fn(self.info,self.quotes,**(self.args|dict(end=self.now+95)))[0])
 
+    def test_wait_reports_each_failed_threshold_and_selected_quote(self):
+        # The BTC observation in the user's log: both confidence and edge fail.
+        quotes = dict(UP=self.quote(".86"), DOWN=self.quote(".15"))
+        side, reasons = fusion.confirmed_favorite(
+            self.info|dict(p_up=.899), quotes, **self.args)
+        self.assertIsNone(side)
+        detail = "; ".join(reasons)
+        self.assertIn("UP ask=0.86", detail)
+        self.assertIn("proxy p=0.899 < 0.900", detail)
+        self.assertIn("estimated net edge +0.033 < 0.040", detail)
+
+    def test_price_cap_refusal_is_not_hidden_by_negative_edge(self):
+        quotes = dict(UP=self.quote(".99"), DOWN=self.quote(".02"))
+        side, reasons = fusion.confirmed_favorite(self.info, quotes, **self.args)
+        self.assertIsNone(side)
+        message = (f"WAIT btc-updown-5m-{self.start}: 75s left; fusion P(up)=0.980; "
+                   + "; ".join(reasons))
+        line = paper.status_line(message)
+        self.assertIn("UP 0.99", line)
+        self.assertIn("ask 0.99 > 0.95", line)
+        self.assertIn("edge", line)
+
+    def test_eligible_favorite_fills_five_shares_after_fresh_arrival(self):
+        instant = [self.now]
+        args = self.plan_args()
+        snap = (args["slug"], self.tokens, self.end, args["rate"], self.quotes,
+                self.info|dict(slug=args["slug"]))
+        def fresh_book(*unused):
+            instant[0] = self.now+.8
+            return self.quotes["UP"]|dict(ts=self.now+.6)
+        with patch.object(paper.local, "running", True, create=True), \
+                patch.object(paper.clock, "synced", paper.time.monotonic()), \
+                patch.object(paper.clock, "now", side_effect=lambda: instant[0]), \
+                patch.object(paper.fusion_engine, "reference"), \
+                patch.object(paper, "snapshot", return_value=snap), \
+                patch.object(paper, "arrival_book", side_effect=fresh_book), \
+                patch.object(paper.time, "sleep"):
+            decision = paper.cycle(self.db, "btc", fusion.FAVORITE)
+        self.assertTrue(decision.startswith("PAPER BUY"), decision)
+        # 5 * .92 plus 5 * .05 * .92 * .08 = 4.6184.
+        self.assertEqual(self.db.execute("select side,cost,fee from orders").fetchone(),
+                         ("UP", 4618400, 18400))
+        self.assertEqual(self.db.execute("select count(*) from reservations").fetchone()[0], 0)
+
     def test_each_coin_uses_same_five_share_plan_in_paper_and_preview(self):
         with patch.object(paper.local,"running",True,create=True), \
                 patch.object(paper.clock,"synced",paper.time.monotonic()), \

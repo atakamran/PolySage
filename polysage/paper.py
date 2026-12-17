@@ -1089,6 +1089,21 @@ def compact_decision(body):
         fields.append(f'{ask[1]} {ask[2]}')
     if edge:
         fields.append(f'edge {edge[1]}')
+    if 'favorite entry window requires' in detail and remaining:
+        seconds = int(remaining[1])
+        fields.append(f'entry opens in {seconds-90}s (60-90s left)' if seconds > 90
+                      else 'entry closed (60-90s left)')
+        return ' | '.join(fields)
+    if 'confirmed favorite:' in detail:
+        if edge and '< 0.040' in detail:
+            fields[-1] += ' < 0.040'
+        for reason in detail.split(';'):
+            reason = reason.strip()
+            if reason.startswith('favorite '):
+                fields.append(reason.removeprefix('favorite '))
+            elif reason.startswith('proxy p=') and ' < ' in reason:
+                fields.append(reason.replace('proxy p=', 'p '))
+        return ' | '.join(fields)
     reasons = []
     for text, label in (('entry window requires', 'outside entry window'),
                         ('fusion price range', 'price outside range'),
