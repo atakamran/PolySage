@@ -13,6 +13,8 @@ auto-redeem). Validate in paper first.
 """
 from __future__ import annotations
 
+from .live import retire
+
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -184,6 +186,7 @@ class Executor:
     # ------------------------------------------------------------------ #
     # LIVE paths
     # ------------------------------------------------------------------ #
+    @retire
     def _open_live(self, slug, asset, side, token_id, sized) -> Optional[Position]:
         """Place a marketable BUY as a Fill-And-Kill order, retrying on rejection.
 
@@ -235,6 +238,7 @@ class Executor:
               f"(last error: {last_exc})")
         return None
 
+    @retire
     def _place_live(self, token_id: str, price: float, size: float, *, buy: bool):
         """Sign + POST a marketable FAK order, abstracting the v1/v2 SDK split.
 
@@ -289,6 +293,7 @@ class Executor:
                         return size
         raise RuntimeError("Unknown fill quantity, reconcile before retrying")
 
+    @retire
     def _close_live(self, pos: Position, exit_price: float) -> bool:
         """Try to flatten via opposing-side FAK. Returns True if it actually sold,
         False if the book was empty/thin and nothing matched (caller then holds
@@ -371,6 +376,7 @@ class Executor:
             "  No further live orders will be attempted this run.\n"
         )
 
+    @retire
     def live_collateral_usd(self) -> Optional[float]:
         """Real CLOB collateral balance, in dollars. None on error.
 

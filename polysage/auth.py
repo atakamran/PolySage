@@ -35,6 +35,8 @@ Paper mode never imports this module, so py-clob-client is only needed for live.
 """
 from __future__ import annotations
 
+from .live import retire
+
 import json
 import os
 from typing import Optional
@@ -107,6 +109,7 @@ def _save_cached_creds(address: str, creds) -> None:
         pass
 
 
+@retire
 def build_live_client(cfg: Config, *, refresh: bool = False, verbose: bool = True):
     """Construct, authenticate and return a ready-to-trade ClobClient.
 
@@ -179,6 +182,7 @@ def _mask(secret: str) -> str:
     return f"{secret[:4]}…{secret[-4:]}"
 
 
+@retire
 def ensure_allowances(client, cfg: Config, verbose: bool = True) -> bool:
     """Set the collateral (USDC) allowance so live orders can actually fill.
 

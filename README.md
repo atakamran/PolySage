@@ -45,12 +45,15 @@ The account prints at startup and every 30 seconds, including when unchanged
 or when the trading loop is blocked on network I/O. A separate read-only SQLite
 connection handles reporting and stops with the runner. `--once` does not start
 the periodic reporter. Colors remain disabled for redirected output/NO_COLOR.
+W/L counts and percentages use only officially settled wins and losses.
+The display reads `rates pending` until the first result. JSON status includes
+`win_rate` and `loss_rate` as fractions and `win_pct` and `loss_pct` as percentages.
 
 ```text
 22:20 |      wait | BTC | 240s | DOWN 0.16 | edge +0.001 | edge too low
 22:20 |      wait | ETH | 240s | UP 0.62 | edge +0.010 | edge too low
 22:20 |      wait | XRP | awaiting official settlement
-22:20 |   account | cash $95.74 | held $4.26 | open 1/4 | P&L $+0.00 | fees $0.0064 | W/L 0/0
+22:20 |   account | cash $95.74 | held $4.26 | reserved $0.00 | pending $0.00 | open 1/4 | P&L $+0.00 | fees $0.0064 | W/L 0/0 (rates pending)
 ```
 
 ### Paper versus future live execution
@@ -178,16 +181,17 @@ account under `data/forward_*` and saves a report. It stops after the requested
 observation duration plus in-flight request/shutdown and label-collection time.
 The WebSocket check requires fresh real book pairs before and after a forced
 resubscription. It exits unsuccessfully if the actual exchange cannot be checked.
-See [current readiness evidence](docs/readiness-2026-12-17.md) for verified
-results and remaining external requirements.
+See [upgrade evidence and operating controls](docs/upgrade-evidence.md) for the latest verification,
+research commands and restrictions. The [previous report](docs/readiness-2026-12-17.md)
+describes an earlier build.
 
 Public requests identify themselves as PolySage and request JSON. Continuous
 workers allow five seconds for connection/TLS setup, then two seconds for
 clock/book reads or eight seconds for metadata/predictor reads. A failed pooled
 connection is discarded before one retry after 150 ms. Diagnostic requests
-retain their 15-second socket timeout and one-second retry delay. HTTP errors
-(including 403), certificate validation failures and invalid JSON are not
-retried within the request. TLS verification stays enabled.
+retain their 15-second socket timeout and one-second retry delay. Transient 500/502/503/504 responses can retry once unless Retry-After applies.
+Continuous workers cool down together on 403 and 429. Access denials, certificate
+failures and invalid JSON never retry within the request. TLS verification stays enabled.
 `NO TRADE market data ...` identifies the failing host and endpoint: a persistent
 403 means public API access is still denied; a timeout means the connection did
 not complete. Check local network/proxy connectivity for persistent failures.

@@ -7,25 +7,87 @@ import itertools
 import json
 import math
 import random
+import time
 from importlib.metadata import version
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
 from decimal import Decimal as D, ROUND_HALF_UP
-from statistics import mean
+from statistics import mean, correlation
 
 from . import execution, paper
 from .fusion import VERSION, choose
 
-SPEC = "window-v1"
-FEATURES = ("mid", "spread", "imbalance", "remaining", "proxy_move", "sigma", "fusion")
+SPEC = "window-v2"
+FEATURES = ("mid", "spread", "imbalance", "remaining", "proxy_move", "sigma",
+            "depth", "book_age", "predictor_age", "opening_basis", "uncertainty",
+            "return_5", "return_30", "return_120", "momentum_missing",
+            "binance_flow", "flow_missing", "prior_correlation", "correlation_missing", "fusion")
+
+
+def progress(db, strategy):
+    rows = dataset(db)
+    n = len({r["start"] for r in rows})
+    last = db.execute("select max(ts) from events where kind='prediction'").fetchone()[0]
+    age = f"{max(0, time.time()-last):.0f}s ago" if last else "none"
+    health = []
+    for asset in paper.ASSETS:
+        entry = db.execute("""select ts,detail from events where kind='cycle'
+            and (slug=? or slug like ?) order by rowid desc limit 1""", (asset, asset+"-%")).fetchone()
+        state = "offline"
+        if entry and time.time()-entry[0] <= 45:
+            data = json.loads(entry[1])
+            state = data.get("source") or data["category"]
+            if data.get("data_pause_s"):
+                state += "/paused"
+        health.append(f"{asset}={state}")
+    model = VERSION if strategy == "oracle_fusion" else "momentum"
+    return (f"[research] {model} | ML collecting {n} windows, >= {max(0,123-n)} more to first fold "
+            f"| last prediction {age} | " + " ".join(health))
+
+
+def validate_pair(quotes, at, start, rate, *, after=0):
+    if set(quotes) != {"UP", "DOWN"}:
+        raise ValueError("Incomplete pair")
+    for q in quotes.values():
+        for k in ("ask", "bid", "size", "support"):
+            q[k] = D(q[k])
+        if not (q["condition"] and 0 < q["bid"] < q["ask"] < 1 and
+                q["ask"]-q["bid"] <= D(".02") and q["support"].is_finite()
+                and q["support"] > 0 and q["bid"] % D(q["tick"]) == 0):
+            raise ValueError("Invalid quote")
+        execution.execute(q, limit=q["ask"], rate=rate, arrival=after, received=at, expiry=start+300)
+    if (quotes["UP"]["condition"] != quotes["DOWN"]["condition"] or
+            sum(q["ask"] for q in quotes.values()) < 1 or sum(q["bid"] for q in quotes.values()) > 1):
+        raise ValueError("Inconsistent outcomes")
+
+
+def with_history(rows):
+    # Cross-asset dependence uses only earlier completed windows, never
+    # another coin's later observation in this window or a future label.
+    history = []
+    for _, group in itertools.groupby(rows, key=lambda r:r["start"]):
+        current = {}
+        for row in group:
+            asset = row["asset"]
+            pairs = [(h[asset], mean(v for a,v in h.items() if a != asset))
+                     for h in history[-30:] if asset in h and len(h)>1]
+            valid = len(pairs) >= 10 and all(len(set(col)) > 1 for col in zip(*pairs))
+            row["x"][-3:-1] = [correlation(*zip(*pairs)) if valid else 0, int(not valid)]
+            current[asset] = row["x"][4]
+        history.append(current)
+    return rows
 
 
 def labels(db):
     outcomes = {s: (outcome, ts) for s, outcome, ts in db.execute(
         "select slug,outcome,settled from orders where paid is not null")}
     for slug, ts, raw in db.execute("select slug,ts,detail from events where kind='official-label'"):
-        outcomes[slug] = (json.loads(raw)["winner"], ts)
+        winner = json.loads(raw)["winner"]
+        if slug in outcomes and outcomes[slug][0] != winner:
+            raise ValueError("Conflicting official outcomes")
+        # Never move a traded settlement earlier than its actual ledger credit.
+        outcomes.setdefault(slug, (winner, ts))
     return outcomes
 
 
@@ -69,12 +131,15 @@ def collect(db, limit=100, stop=None):
 
 def dataset(db):
     outcomes = labels(db)
+    mappings = {slug:json.loads(raw).get("tokens") for slug,raw in db.execute(
+        "select slug,detail from events where kind='official-label'")}
+    traded = {s:(side,token) for s,side,token in db.execute("select slug,side,token from orders")}
     snapshots, samples, arrivals = {}, {}, {}
     for ts, slug, kind, raw in db.execute(
             "select ts,slug,kind,detail from events where kind in ('snapshot','prediction','shadow') order by rowid"):
         detail = json.loads(raw)
         if kind == "shadow":
-            arrivals[slug, detail["decision_ts"]] = detail
+            arrivals[slug, detail["decision_ts"], detail.get("delay", execution.DELAY)] = detail
             continue
         if kind == "snapshot":
             snapshots[slug] = (ts, detail)
@@ -91,25 +156,61 @@ def dataset(db):
                 or not 60 <= left <= 90 or not 0 <= ts-at <= 1
                 or not 0 <= at-info["asof"] <= 5 or resolved < start+300):
             continue
-        quotes = snap["quotes"]
-        if any(not 0 <= at-q["ts"] <= 2 for q in quotes.values()):
+        asset = slug.split("-")[0]
+        tokens = snap.get("tokens", {})
+        if (asset not in paper.ASSETS or slug != f"{asset}-updown-5m-{start}" or start%300
+                or winner not in ("UP", "DOWN") or info.get("source") != "binance_proxy"
+                or info.get("reference_source") != "polymarket_website_openPrice"
+                or snap.get("end") != start+300 or not at <= seen <= ts
+                or slug in mappings and tokens != mappings[slug]
+                or slug in traded and tokens.get(traded[slug][0]) != traded[slug][1]
+                or set(tokens) != {"UP","DOWN"} or len(set(tokens.values())) != 2
+                or not all(t.isascii() and t.isdigit() and int(t)>0 for t in tokens.values())
+                or D(snap["rate"]) != (D(".05") if asset=="btc" else D(".01"))):
             continue
-        for q in quotes.values():
-            for k in ("ask", "bid", "size", "support"):
-                q[k] = D(q[k])
+        quotes = snap["quotes"]
+        validate_pair(quotes, at, start, D(snap["rate"]))
+        if not (0 <= info["p_up"] <= 1 and info["sigma_300"] > 0 and info["reference"] > 0
+                and info["current_proxy"] > 0 and info["basis_ratio"] > 0 and math.isfinite(resolved)):
+            raise ValueError("Invalid prediction or label")
         up = quotes["UP"]
         mid = float(up["bid"]+up["ask"])/2
         x = [mid, float(up["ask"]-up["bid"]), float(up["support"]/(up["support"]+up["size"])),
-             left, info["current_proxy"]/info["reference"]-1, info["sigma_300"], info["p_up"]]
+             left, info["current_proxy"]/info["reference"]-1, info["sigma_300"]]
+        momentum = info.get("momentum", {})
+        flow = info.get("binance_flow_30")
+        p = info["p_up"]
+        depth = min(float(q["size"]) for q in quotes.values())
+        x.extend([depth, at-min(q["ts"] for q in quotes.values()), at-info["asof"],
+                  info["basis_ratio"]-1, p*(1-p), *(momentum.get(str(i),0) for i in (5,30,120)),
+                  int(not momentum), flow or 0, int(flow is None), 0, 1, p])
+        if not all(math.isfinite(v) for v in x):
+            raise ValueError("Non-finite feature")
         samples[slug] = dict(slug=slug, asset=slug.split("-")[0], start=start, at=at, resolved=resolved,
                              regime="high" if x[5] >= .003 else "low", x=x, y=int(winner == "UP"),
-                             quotes=quotes, rate=snap.get("rate"))
+                             trend="trending" if abs(x[4]) >= x[5] else "ranging",
+                             liquidity="deep" if depth >= 25 else "thin",
+                             quotes=quotes, rate=snap["rate"], tokens=tokens)
     for row in samples.values():
-        row["arrival"] = arrivals.get((row["slug"], row["at"]))
-    return sorted(samples.values(), key=lambda r: r["at"])
+        row["arrivals"] = {}
+        for delay in (execution.DELAY, 1.5):
+            a = arrivals.get((row["slug"], row["at"], delay))
+            if not a:
+                continue
+            target = row["at"]+delay
+            if not target <= a["received"] <= target+2:
+                continue
+            try:
+                validate_pair(a["quotes"], a["received"], row["start"], D(row["rate"]), after=target)
+            except paper.ERRORS:
+                continue
+            if a["quotes"]["UP"]["condition"] == row["quotes"]["UP"]["condition"]:
+                row["arrivals"][delay] = a
+        row["arrival"] = row["arrivals"].get(execution.DELAY)
+    return with_history(sorted(samples.values(), key=lambda r: (r["at"],r["slug"])))
 
 
-def fit(train, calibration, test):
+def fit(train, calibration, test, *, save=None):
     from sklearn.linear_model import LogisticRegression
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
@@ -130,6 +231,8 @@ def fit(train, calibration, test):
                     for p in model.predict_proba([r["x"] for r in rows])[:, 1]]
         scaler = LogisticRegression().fit(logits(calibration), [r["y"] for r in calibration])
         predicted = scaler.predict_proba(logits(test))[:, 1].tolist()
+        if save:
+            save(name, model, scaler)  # freeze original fit before bootstrap refits
         # Estimate sensitivity to the training windows. Hold calibration data fixed.
         by_window = defaultdict(list)
         for r in train:
@@ -177,11 +280,22 @@ def interval(rows, values):
 def score(rows, probs):
     errors = [(r["y"]-p)**2 for r,p in zip(rows, probs)]
     losses = [-math.log(max(1e-15, p if r["y"] else 1-p)) for r,p in zip(rows, probs)]
-    return dict(n=len(rows), brier=mean(errors), log_loss=mean(losses),
+    bins = defaultdict(list)
+    for row, p in zip(rows, probs):
+        if not 0 <= p <= 1:
+            raise ValueError("Invalid probability")
+        bins[min(9, int(10*p))].append((p,row["y"]))
+    calibration = [dict(decile=i, n=len(pairs), predicted=mean(p for p,y in pairs),
+                        observed=mean(y for p,y in pairs)) for i,pairs in sorted(bins.items())]
+    return dict(n=len(rows), brier=mean(errors), log_loss=mean(losses), calibration=calibration,
                 brier_ci95=interval(rows, errors))
 
 
-def replay(rows, probabilities=None):
+def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=False):
+    if cap not in (10, 20) or delay not in (execution.DELAY, 1.5):
+        raise ValueError("Unsupported scenario")
+    streak = paused_until = attempts = 0
+    fees = slippage = D(0)
     equity = peak = D(100)
     dd = D(0)
     profits, trades = [], []
@@ -193,11 +307,13 @@ def replay(rows, probabilities=None):
     def push(instant, priority, kind, payload):
         heapq.heappush(events, (instant, priority, next(serial), kind, payload))
     def risk(cost, instant):
+        if breakers and instant < paused_until:
+            return "loss pause"
         exposure = sum((item[1] for item in pending.values()), D(0))+sum(reserved.values(), D(0))
         units = lambda value: int(value*paper.UNIT)
         return paper.budget_reason(units(cost), cash=units(equity-exposure), exposure=units(exposure),
                                    today=units(daily[int(instant//86400)]), drawdown=units(peak-equity),
-                                   slots=len(pending)+len(reserved))
+                                   slots=len(pending)+len(reserved), cap=cap*paper.UNIT)
 
     while events:
         instant, _, _, kind, payload = heapq.heappop(events)
@@ -205,6 +321,9 @@ def replay(rows, probabilities=None):
             r, cost, side = payload
             pending.pop(r["asset"])
             profit = (D(5) if (side == "UP") == bool(r["y"]) else D(0))-cost
+            streak = streak+1 if profit < 0 else 0
+            if streak >= 4:
+                paused_until = instant+1800
             equity += profit
             daily[int(instant//86400)] += profit
             peak = max(peak, equity)
@@ -213,16 +332,20 @@ def replay(rows, probabilities=None):
             trades.append(r)
             continue
         if kind == "arrival":
-            r, side, floor, depth = payload
+            r, side, floor, depth, a = payload
             maximum = reserved.pop(r["asset"])
-            a, rate, end = r["arrival"], D(r["rate"]), r["start"]+300
+            rate, end = D(r["rate"]), r["start"]+300
             q, initial = a["quotes"][side], r["quotes"][side]
             if (D(q["ask"]) < floor or D(q["size"]) < depth
                     or q.get("condition") != initial.get("condition")):
                 reasons["arrival price or depth"] += 1
                 continue
-            match = execution.execute(q, limit=initial["ask"], rate=rate,
-                                      arrival=r["at"]+execution.DELAY, received=instant, expiry=end)
+            try:
+                match = execution.execute(q, limit=initial["ask"], rate=rate,
+                                          arrival=r["at"]+delay, received=instant, expiry=end)
+            except (ArithmeticError, ValueError, KeyError, TypeError):
+                reasons["invalid arrival"] += 1
+                continue
             if not match:
                 reasons["FOK rejected"] += 1
                 continue
@@ -230,13 +353,15 @@ def replay(rows, probabilities=None):
             if cost > maximum or risk(cost, instant):
                 reasons["risk"] += 1
                 continue
+            fees += match["fee"]
+            slippage += match["gross"]-5*initial["ask"]
             pending[r["asset"]] = (r, cost, side)
             purchased.add((r["asset"], r["start"]))
             push(r["resolved"], 0, "settlement", (r, cost, side))
             continue
 
         i, r = payload
-        a = r["arrival"]
+        a = r["arrival"] if delay == execution.DELAY else r["arrivals"].get(delay)
         if not a or not r["rate"]:
             reasons["missing paired depth"] += 1
             continue
@@ -262,18 +387,36 @@ def replay(rows, probabilities=None):
             reasons["risk"] += 1
             continue
         reserved[r["asset"]] = maximum
-        push(a["received"], 1, "arrival", (r, side, floor, depth))
+        attempts += 1
+        push(a["received"], 1, "arrival", (r, side, floor, depth, a))
     losses = -sum(p for p in profits if p < 0)
     groups = {}
-    for key in ("asset", "regime"):
+    for key in ("asset", "regime", "trend", "liquidity"):
+        if not rows or key not in rows[0]:
+            continue
         for group in sorted({r[key] for r in rows}):
             values = [p for r,p in zip(trades, profits) if r[key] == group]
             groups[group] = dict(n=len(values), pnl=sum(values),
                                  win_rate=mean(p>0 for p in values) if values else None)
-    return dict(groups=groups, completed=len(profits), pnl=sum(profits), max_drawdown=float(dd), reasons=reasons,
+    return dict(evidence="historical depth simulation", simulated_delay_s=delay, cap_usd=cap,
+                initial=100, ending=float(equity), fees=float(fees), slippage_vs_decision=float(slippage),
+                expected_net=mean(profits) if profits else None, attempts=attempts,
+                fill_rate=len(profits)/attempts if attempts else None,
+                rejection_rate=1-len(profits)/attempts if attempts else None,
+                groups=groups, completed=len(profits), pnl=sum(profits), max_drawdown=float(dd), reasons=reasons,
                 win_rate=mean(p>0 for p in profits) if profits else None,
                 mean_pnl_ci95=interval(trades, profits),
                 profit_factor=sum(p for p in profits if p>0)/losses if losses else None)
+
+
+def scenarios(rows, probs=None):
+    matched = [i for i,r in enumerate(rows) if r["arrival"] and r.get("arrivals",{}).get(1.5)]
+    subset = [rows[i] for i in matched]
+    values = None if probs is None else [probs[i] for i in matched]
+    return dict(replay=replay(rows, probs, breakers=True),
+                conservative=replay(rows, probs, cap=10, breakers=True),
+                paired_windows=len({r["start"] for r in subset}),
+                latency=[replay(subset, values, delay=d, breakers=True) for d in (.5,1.5)])
 
 
 def evaluate(rows):
@@ -294,20 +437,35 @@ def evaluate(rows):
         report["status"] = "insufficient resolved windows or class coverage"
         return report
     report["libraries"] = {n: version(n) for n in ("lightgbm", "xgboost", "scikit-learn")}
+    predictions["ensemble"] = [mean(values) for values in zip(
+        predictions["logistic"], predictions["lightgbm"], predictions["xgboost"])]
+    # Predeclared rule. Compare against each fixed baseline on the same tests.
+    predictions["regime_rule"] = [predictions["ensemble" if r["trend"]=="trending" else "market"][i]
+                                  for i,r in enumerate(output)]
     report["predictions"] = [dict(slug=row["slug"], at=row["at"], y=row["y"],
         p={k:v[i] for k,v in predictions.items()}, training_sensitivity={k:v[i] for k,v in uncertainty.items()})
         for i,row in enumerate(output)]
-    report["momentum"] = replay(output)
+    report["momentum"] = scenarios(output)
     for name, probs in predictions.items():
         delta = [(r["y"]-p)**2-(r["y"]-r["x"][-1])**2 for r,p in zip(output,probs)]
         metrics = score(output, probs)
-        metrics.update(replay=replay(output, probs), paired_brier_delta_ci95=interval(output, delta))
-        for key in ("asset", "regime"):
+        metrics.update(**scenarios(output, probs), paired_brier_delta_ci95=interval(output, delta))
+        for key in ("asset", "regime", "trend", "liquidity"):
             for group in sorted({r[key] for r in output}):
                 subset = [(r,p) for r,p in zip(output,probs) if r[key] == group]
                 metrics[group] = score(*zip(*subset))
         report[name] = metrics
     return report
+
+
+def baselines(rows):
+    if not rows:
+        return None
+    out = dict(evidence="descriptive only, all eligible historical observations", momentum=scenarios(rows))
+    for name, index in (("market",0), ("fusion",-1)):
+        values = [r["x"][index] for r in rows]
+        out[name] = dict(**score(rows, values), **scenarios(rows, values))
+    return out
 
 
 def distribution(values):
@@ -318,31 +476,75 @@ def distribution(values):
                 p95_ms=round(ordered[math.ceil(.95*len(values))-1], 2))
 
 
-def telemetry(db):
+def execution_stats(db):
+    counts, limits = Counter(), {}
+    movement = []
+    for slug, kind, raw in db.execute("""select slug,kind,detail from events
+            where kind in ('intent','fill','cancel') order by rowid"""):
+        item = json.loads(raw)
+        counts[kind] += 1
+        if kind == "intent":
+            limits[slug] = item.get("limit")
+        else:
+            limit = limits.pop(slug,None)
+            match = item.get("execution")
+            if kind == "fill" and limit and match:
+                movement.append(D(match["gross"])-5*D(limit))
+    done = counts["fill"]+counts["cancel"]
+    return dict(evidence="persistent paper, all recorded versions", events=counts,
+                closed_intents=done, fill_rate=counts["fill"]/done if done else None,
+                cancellation_rate=counts["cancel"]/done if done else None,
+                measured_decision_pairs=len(movement),
+                slippage_vs_decision=float(sum(movement)) if movement else None)
+
+
+def telemetry(db, since=0, until=1e12):
     result = {}
     for asset in paper.ASSETS:
         ages, latencies, decisions, failures = [], [], [], []
         intents = {}
+        requests, successful, recovery = Counter(), [], []
+        failed_since = last_prediction = None
         markets = set()
         reasons = Counter()
         for slug, kind, ts, raw in db.execute(
-                "select slug,kind,ts,detail from events where slug like ? or slug=? order by rowid",
-                (asset+"-%", asset)):
+                "select slug,kind,ts,detail from events where (slug like ? or slug=?) and ts>=? and ts<? order by rowid",
+                (asset+"-%", asset, since, until)):
             data = json.loads(raw)
             if kind == "snapshot":
                 markets.add(slug)
-                ages.append(1000*(ts-min(q["ts"] for q in data["quotes"].values())))
+                ages.append(1000*(data.get("decision_ts",ts)-min(q["ts"] for q in data["quotes"].values())))
+            elif kind == "prediction":
+                last_prediction = ts
             elif kind == "intent":
                 intents[slug] = ts
             elif kind == "arrival-book" and slug in intents:
                 latencies.append(data.get("latency_ms", 1000*(ts-intents.pop(slug))))
             elif kind == "cycle":
+                for attempt in data.get("requests", []):
+                    if len(attempt) != 3:
+                        continue  # older records cannot distinguish HTTP success
+                    endpoint, elapsed, status = attempt
+                    requests[status] += 1
+                    if status == "ok":
+                        successful.append(elapsed)
+                if data["category"] == "data_error" and failed_since is None:
+                    failed_since = ts
+                elif failed_since is not None and data["source"] and data["category"] != "data_error":
+                    if ts >= failed_since:
+                        recovery.append((ts-failed_since)*1000)
+                    failed_since = None
                 reasons[data["category"]] += 1
                 if data["category"] == "data_error":
                     failures.append(data["elapsed_ms"])
                 elif data["source"]:
                     decisions.append(data["elapsed_ms"])
-        result[asset] = dict(markets=len(markets), cycles=reasons, older_book_age=distribution(ages),
+        total = sum(requests.values())
+        result[asset] = dict(markets=len(markets), requests=requests,
+                             request_error_rate=1-requests["ok"]/total if total else None,
+                             cycle_error_rate=reasons["data_error"]/sum(reasons.values()) if reasons else None,
+                             success_latency=distribution(successful), recovery_to_snapshot=distribution(recovery),
+                             last_prediction=last_prediction, cycles=reasons, older_book_age=distribution(ages),
                              intent_to_arrival_book=distribution(latencies), cycle=distribution(decisions),
                              data_error=distribution(failures))
     return result
@@ -367,6 +569,8 @@ def check_ml():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--collect-labels", action="store_true")
+    parser.add_argument("--since", type=float, help="UTC Unix seconds for a bounded ledger audit only")
+    parser.add_argument("--until", type=float)
     parser.add_argument("--check-ml", action="store_true", help="fit/calibrate/predict all real ML libraries using runtime fixtures")
     args = parser.parse_args()
     if args.check_ml:
@@ -374,18 +578,33 @@ def main():
         return
     path = (paper.ROOT/"account.db").as_uri()
     with closing(sqlite3.connect(path+("?mode=rw" if args.collect_labels else "?mode=ro"), uri=True)) as db:
+        if args.since is not None or args.until is not None:
+            if args.since is None or args.until is None or not 0 <= args.since < args.until:
+                parser.error("Specify an increasing --since and --until pair")
+            db.execute("begin")
+            counts = dict(db.execute("select kind,count(*) from events where ts>=? and ts<? group by kind",
+                                     (args.since,args.until)))
+            print(json.dumps(dict(evidence="persistent paper ledger", events=counts,
+                                  assets=telemetry(db,args.since,args.until)), indent=2))
+            return
         if args.collect_labels:
             with closing(paper.writer_lock(paper.ROOT)):
                 collect(db)
         db.execute("begin")
         rows = dataset(db)
         categories = dict(db.execute("select json_extract(detail,'$.category'),count(*) from events where kind='cycle' group by 1"))
-        print(json.dumps(dict(assets=telemetry(db), cycles=categories, events=dict(db.execute("select kind,count(*) from events group by kind")),
-                              observed=db.execute("select count(distinct slug) from events where kind='snapshot'").fetchone()[0],
+        assets = telemetry(db)
+        events = dict(db.execute("select kind,count(*) from events group by kind"))
+        observed = db.execute("select count(distinct slug) from events where kind='snapshot'").fetchone()[0]
+        state = paper.summary(db)
+        stats = execution_stats(db)
+        db.rollback()  # release reader before fitting, bootstrapping or disk I/O
+        print(json.dumps(dict(assets=assets, cycles=categories, events=events, observed=observed,
                               samples=len(rows), independent_windows=len({r["start"] for r in rows}),
                               samples_by_asset=dict(Counter(r["asset"] for r in rows)),
                               paired_depth_samples=sum(r["arrival"] is not None for r in rows),
-                              account=paper.summary(db), evaluation=evaluate(rows)), indent=2))
+                              account=state, paper_execution=stats, evaluation=evaluate(rows),
+                              descriptive=baselines(rows)), indent=2))
 
 
 if __name__ == "__main__":

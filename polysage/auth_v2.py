@@ -16,6 +16,8 @@ We only derive creds, sync the CLOB balance cache, and trade.
 """
 from __future__ import annotations
 
+from .live import retire
+
 import json
 import os
 
@@ -69,6 +71,7 @@ def _mask(secret: str) -> str:
     return f"{secret[:4]}…{secret[-4:]}"
 
 
+@retire
 def build_live_client_v2(cfg: Config, *, refresh: bool = False, verbose: bool = True):
     """Build an authenticated v2 ClobClient for the deposit-wallet (type 3) flow.
 

@@ -14,6 +14,10 @@ def execute(quote, *, limit, rate, arrival, received, expiry, tif="FOK", quantit
         raise ValueError("Invalid order parameters")
     if not (arrival <= quote["ts"] <= received < expiry-2 and received-quote["ts"] <= 2):
         raise ValueError("Invalid arrival time")
+    if not quote["asks"] or D(quote["ask"]) != D(quote["asks"][0][0]):
+        raise ValueError("Top ask disagrees with executable ladder")
+    if "size" in quote and D(quote["size"]) != D(quote["asks"][0][1]):
+        raise ValueError("Top size disagrees with executable ladder")
     remaining, gross, fee = quantity, D(0), D(0)
     fills = []
     previous = D(0)

@@ -57,6 +57,24 @@ class CompactDecisionTests(unittest.TestCase):
 
 
 class AccountHeartbeatTests(unittest.TestCase):
+    def test_rates_exclude_pending_positions_and_cancelled_intents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db = p.account(Path(folder)/'paper')
+            try:
+                with db:
+                    p.record(db, "cancelled", "cancel")
+                    for i, paid in enumerate((None, 5000000, 0, 5000000)):
+                        db.execute("insert into orders values (?,?,?,?,?,?,?,?,?,?)",
+                                   (str(i), "UP", str(i+1), 100, 2000000, 0, 80,
+                                    None if paid is None else ("UP" if paid else "DOWN"),
+                                    paid, None if paid is None else 110))
+                state = p.summary(db)
+                self.assertEqual(state["win_rate"], 2/3)
+                self.assertEqual(state["loss_rate"], 1/3)
+                self.assertIn("W/L 2/1 (W 66.67% / L 33.33%)", p.account_line(state))
+            finally:
+                db.close()
+
     def test_balance_is_not_repeated_between_periodic_reports_after_a_trade(self):
         with tempfile.TemporaryDirectory() as folder:
             db = p.account(Path(folder)/'paper')
@@ -97,6 +115,7 @@ class AccountHeartbeatTests(unittest.TestCase):
                     time.sleep(.08)
                     self.assertEqual(len(lines), count)
                 self.assertIn('$100.00', lines[0])
+                self.assertIn('W/L 0/0 (rates pending)', lines[0])
                 self.assertEqual(p.summary(db)['cash'], 100)
                 self.assertFalse(any(t.name == 'paper-account-log' for t in threading.enumerate()))
             finally:

@@ -25,7 +25,7 @@ def future_variance_seconds(remaining):
 def forecast(rows, *, start, end, now, reference):
     if not math.isfinite(reference) or reference <= 0:
         raise ValueError("Invalid published opening reference")
-    prices = {}
+    prices, flow = {}, {}
     previous = None
     for row in rows:
         opened, closed = int(row[0]), int(row[6])
@@ -39,6 +39,11 @@ def forecast(rows, *, start, end, now, reference):
         price = float(row[4])
         if not math.isfinite(price) or price <= 0:
             raise ValueError("Invalid predictor price")
+        if len(row) >= 10:
+            total, buys = float(row[5]), float(row[9])
+            if not math.isfinite(total) or not 0 <= buys <= total:
+                raise ValueError("Invalid predictor volume")
+            flow[second] = total, buys
         prices[second] = price
         previous = second
     if not prices:
@@ -71,7 +76,11 @@ def forecast(rows, *, start, end, now, reference):
         expected_twap = (sum(known)*basis_ratio + remaining*current)/60
     standard_error = current*math.sqrt(var_per_second*future_variance_seconds(remaining))
     p_up = NormalDist().cdf((expected_twap-reference)/standard_error)
-    return dict(strategy=VERSION, source="binance_proxy", calibrated=False,
+    recent = [flow[t] for t in range(asof-30, asof) if t in flow]
+    volume = sum(v for v, _ in recent)
+    imbalance = 2*sum(b for _, b in recent)/volume-1 if len(recent) == 30 and volume else None
+    return dict(momentum={str(n): math.log(values[-1]/values[-1-n]) for n in (5, 30, 120)},
+                binance_flow_30=imbalance, strategy=VERSION, source="binance_proxy", calibrated=False,
                 reference_source="polymarket_website_openPrice", twap_seconds=60,
                 reference=reference, opening_proxy=opening_proxy, basis_ratio=basis_ratio,
                 current_proxy=current, expected_twap=expected_twap, p_up=p_up,

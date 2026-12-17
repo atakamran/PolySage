@@ -146,6 +146,7 @@ def _summary(db):
     now = clock.now()
     day = int(now // 86400)
     daily = fees = pending = wins = losses = 0
+    streak = last_loss = gains = lost = 0
     unsettled = []
     for slug, cost, fee, paid, settled, expiry in db.execute(
             "select slug,cost,fee,paid,settled,expiry from orders order by settled is null,settled,rowid"):
@@ -161,6 +162,11 @@ def _summary(db):
             realized_equity += paid-cost
             peak = max(peak, realized_equity)
             max_dd = max(max_dd, peak-realized_equity)
+            gains += max(paid-cost, 0)
+            lost += max(cost-paid, 0)
+            streak = streak+1 if paid < cost else 0
+            if paid < cost:
+                last_loss = settled
             wins += paid > cost
             losses += paid < cost
             if int(settled // 86400) == day:
@@ -180,7 +186,12 @@ def _summary(db):
     else:
         value = sum(marks)
     cash = realized_equity-pending
+    decided = wins + losses
     return dict(experiment=exp, initial=start/UNIT, cash=(cash-reserved)/UNIT, reserved=reserved/UNIT,
+                consecutive_losses=streak, exposure=(pending+reserved)/UNIT,
+                loss_pause_until=last_loss+1800 if streak >= 4 and now < last_loss+1800 else None,
+                profit_factor=gains/lost if lost else None,
+                mean_net=(realized_equity-start)/UNIT/(wins+losses) if wins+losses else None,
                 active_cost=active/UNIT, awaiting_settlement=expired/UNIT,
                 unrealized_value=value, max_drawdown=max_dd/UNIT,
                 unsettled_cost=pending/UNIT, equity_at_cost=realized_equity/UNIT,
@@ -189,7 +200,10 @@ def _summary(db):
                 open_positions=len(unsettled), max_positions=MAX_POSITIONS,
                 exposure_limit=MAX_EXPOSURE/UNIT, daily_loss_limit=DAILY_LOSS/UNIT,
                 drawdown_limit=MAX_DRAWDOWN/UNIT,
-                win_rate=wins/(wins+losses) if wins+losses else None)
+                win_rate=wins/decided if decided else None,
+                loss_rate=losses/decided if decided else None,
+                win_pct=round(100*wins/decided, 2) if decided else None,
+                loss_pct=round(100*losses/decided, 2) if decided else None)
 
 
 def get(url, *, book_tokens=None):
@@ -219,18 +233,35 @@ def get(url, *, book_tokens=None):
             # Budget both connection/TLS setup and the response read. Requests
             # uses separate socket timeouts, not an overall request deadline.
             timeout = (min(connect, remaining/2), min(read, remaining/2))
+        public_http.check_limit(parts.hostname)
         sent = time.monotonic()
+        status = "transport"
         try:
             with urlopen(request, timeout=timeout) as response:
-                return json.load(response)
+                status = "invalid_json"
+                data = json.load(response)
+                status = "ok"
+                return data
+        except PermissionError:
+            status = "local_denial"
+            raise
         except HTTPError as error:
+            status = f"http_{error.code}"
             error.close()
+            if (error.code == 429 or error.code == 403 and fast
+                    or error.code in (500, 502, 503, 504) and error.headers and error.headers.get("Retry-After")):
+                public_http.defer(parts.hostname, error.headers, 60 if error.code == 403 else 15)
             hint = ("; public API access denied by server/network policy"
                     if error.code == 403 else "")
-            raise OSError(f"market data {endpoint}: HTTP {error.code}{hint}") from error
+            if (attempt or error.code not in (500, 502, 503, 504)
+                    or error.headers and error.headers.get("Retry-After")):
+                raise OSError(f"market data {endpoint}: HTTP {error.code}{hint}") from error
+            public_http.close()
         except (URLError, TimeoutError, ConnectionError, ssl.SSLError) as error:
             reason = error.reason if isinstance(error, URLError) else error
+            status = "timeout" if isinstance(reason, TimeoutError) else "transport"
             if isinstance(reason, ssl.SSLCertVerificationError):
+                status = "certificate"
                 raise OSError(f"market data {endpoint}: TLS certificate verification failed; "
                               "check system clock and trusted CA certificates") from error
             public_http.close()  # discard failed pooled sockets before reconnecting
@@ -245,7 +276,7 @@ def get(url, *, book_tokens=None):
 
         finally:
             if hasattr(local, "timings"):
-                local.timings.append((parts.hostname+parts.path, round((time.monotonic()-sent)*1000, 2)))
+                local.timings.append((endpoint, round((time.monotonic()-sent)*1000, 2), status))
         delay = .15 if fast else 1
         if deadline is not None and deadline-time.monotonic() <= delay:
             raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
@@ -348,6 +379,13 @@ def parse_book(b, token, after=0):
 def risk_reason(db, slug, amount, state):
     """Called under BEGIN IMMEDIATE; pending outcomes are always fully at risk."""
     asset = slug.split("-", 1)[0]
+    directory = Path(db.execute("pragma database_list").fetchone()[2]).parent
+    if (directory / "STOP").exists():
+        return "emergency STOP"
+    if state["loss_pause_until"]:
+        return "four consecutive losses: 30 minute entry pause"
+    if time.monotonic() < getattr(local, "data_pause", 0):
+        return "data quality pause"
     positions = [s for s, in db.execute("select slug from orders where paid is null")]
     reservations = [s for s, in db.execute("select slug from reservations")]
     exposure = round((state["unsettled_cost"]+state["reserved"])*UNIT)
@@ -360,7 +398,7 @@ def risk_reason(db, slug, amount, state):
                          slots=len(positions)+len(reservations))
 
 
-def budget_reason(amount, *, cash, exposure, today, drawdown, slots):
+def budget_reason(amount, *, cash, exposure, today, drawdown, slots, cap=MAX_EXPOSURE):
     """Integer microdollars shared by online accounting and offline replay."""
     if not 0 < amount <= MAX_ENTRY:
         return "per-entry cost limit"
@@ -368,11 +406,11 @@ def budget_reason(amount, *, cash, exposure, today, drawdown, slots):
         return "maximum simultaneous positions"
     if amount > cash:
         return "insufficient available cash"
-    if exposure+amount > MAX_EXPOSURE:
+    if exposure+amount > cap:
         return "aggregate exposure limit"
-    if today-exposure-amount < -DAILY_LOSS:
+    if today-exposure-amount < -min(cap, DAILY_LOSS):
         return "daily worst-case loss limit"
-    if drawdown+exposure+amount > MAX_DRAWDOWN:
+    if drawdown+exposure+amount > min(cap, MAX_DRAWDOWN):
         return "worst-case drawdown limit"
 
 
@@ -391,6 +429,7 @@ def reserve(db, slug, amount, **detail):
         reason = risk_reason(db, slug, amount, state)
         if reason:
             record(db, slug, "skip-risk", reason=reason)
+            local.skip_reason = reason
             return False
         db.execute("insert into reservations values(?,?,?)", (slug, slug.split("-", 1)[0], amount))
         record(db, slug, "intent", version=execution.VERSION, tif="FOK", **detail)
@@ -414,7 +453,7 @@ def recover(db):
                 release(db, slug, reason="interrupted paper intent")
 
 
-def fill(db, slug, side, token, end, price, rate, match=None):
+def fill(db, slug, side, token, end, price, rate, match=None, *, require_reservation=False):
     # Five-share FOK at the observed ask. No partial exit or synthetic fallback.
     fee = (5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
     if match:
@@ -429,8 +468,12 @@ def fill(db, slug, side, token, end, price, rate, match=None):
         db.execute("delete from reservations where slug=?", (slug,))
         s = summary(db)
         reason = risk_reason(db, slug, cost, s)
+        if require_reservation and not reserved:
+            reason = "missing reservation"
         if reason or clock.now() >= end or reserved and cost > reserved[0]:
             record(db, slug, "skip-risk", reason=reason or "expired or cost exceeds reservation")
+            if reserved:
+                record(db, slug, "cancel", reason=reason or "expired or cost exceeds reservation")
             return
         db.execute("insert into orders values (?,?,?,?,?,?,?,NULL,NULL,NULL)",
                    (slug, side, token, end, cost, int(fee*UNIT), clock.now()))
@@ -521,7 +564,7 @@ def observe(asset="btc", *, prediction=None):
 def snapshot(asset="btc", *, prediction=None):
     if time.monotonic() < clock.retry_after:
         raise ClockUnavailableError(f"Exchange clock retry in {clock.retry_after-time.monotonic():.0f}s")
-    if clock.synced is not None and time.monotonic()-clock.synced >= 60:
+    if getattr(local, "probing", False) or clock.synced is not None and time.monotonic()-clock.synced >= 60:
         clock.sync()
     acquire = lambda: observe(asset, prediction=prediction) if prediction else observe(asset)
     try:
@@ -635,10 +678,10 @@ def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
     if not reserve(db, slug, maximum, side=side, limit=q["ask"], arrival=arrival,
                    clock_uncertainty=clock.uncertainty, strategy=strategy, rate=rate,
                    model_version=info.get('strategy') if info else None):
-        return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"
+        return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard ({getattr(local, 'skip_reason', 'unknown')})"
     try:
         return arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
-                      minimum_depth, arrival, started)
+                      minimum_depth, arrival, started, require_reservation=True)
     finally:
         release(db, slug, reason="interrupted execution")
 
@@ -669,7 +712,7 @@ def arrival_book(token, after, initial):
 
 
 def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
-           minimum_depth, arrival, started):
+           minimum_depth, arrival, started, *, require_reservation=False):
     time.sleep(execution.DELAY)
     # Arrival is expressed using the conservative exchange-clock upper bound.
     # Allow that uncertainty to elapse before declaring an exchange snapshot old.
@@ -722,7 +765,7 @@ def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
         if not match:
             release(db, slug, reason="FOK depth")
             return f"CANCEL {slug}: insufficient FOK depth"
-    if fill(db, slug, side, tokens[side], end, fresh["ask"], rate, match):
+    if fill(db, slug, side, tokens[side], end, fresh["ask"], rate, match, require_reservation=require_reservation):
         return f"PAPER BUY {slug}: 5 {side} shares @ {fresh['ask']} plus simulated fee ({strategy})"
     return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard"
 
@@ -759,6 +802,7 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError,
 def probe(asset):
     start = time.monotonic()
     local.timings = []
+    local.probing = True
     try:
         slug, _, end, rate, quotes = snapshot(asset)
         result = dict(asset=asset, slug=slug, remaining=end-clock.now(),
@@ -766,6 +810,7 @@ def probe(asset):
     except ERRORS as exc:
         result = dict(asset=asset, error=str(exc))
     finally:
+        local.probing = False
         public_http.close()
     result.update(elapsed_ms=round((time.monotonic()-start)*1000, 2), requests=local.timings)
     return result
@@ -773,30 +818,37 @@ def probe(asset):
 
 def shadow(db, slug, decision, tokens, quotes, end):
     # After the strategy has returned, never delay an order to obtain research data.
-    arrival = decision+execution.DELAY
-    time.sleep(max(0, arrival-clock.now()))
-    if clock.now() > arrival+2:
-        return
-    try:
-        fresh = books(tokens)
-        received = clock.now()
-        if not arrival <= received <= min(end-2, arrival+2):
-            return
-        if any(not arrival <= q["ts"] <= received or q["condition"] != quotes[k]["condition"]
-               for k, q in fresh.items()):
-            return
-        with db:
-            record(db, slug, "shadow", decision_ts=decision, received=received, quotes=fresh)
-    except ERRORS as exc:
-        with db:
-            record(db, slug, "shadow-error", reason=str(exc))
+    # Retain independent post-decision pairs for latency sensitivity.
+    # Never backdate a later pair or reuse a pre-arrival book.
+    for delay in (execution.DELAY, 1.5):
+        target = decision + delay
+        time.sleep(max(0, target-clock.now()))
+        try:
+            deadline = min(end-2, target+2)
+            if clock.now() >= deadline:
+                raise BookTimingError("Shadow deadline missed")
+            with request_budget(time.monotonic()+deadline-clock.now()):
+                fresh = books(tokens)
+            received = clock.now()
+            if not target <= received <= deadline or any(
+                    not target <= q["ts"] <= received or q["condition"] != quotes[k]["condition"]
+                    for k, q in fresh.items()):
+                raise BookTimingError("Unpaired or late shadow depth")
+            with db:
+                record(db, slug, "shadow", decision_ts=decision, received=received,
+                       delay=delay, quotes=fresh)
+        except ERRORS as exc:
+            with db:
+                record(db, slug, "shadow-error", delay=delay, reason=str(exc))
 
 
 def monitor(path, asset, strategy, stop, watch):
     local.running = True
     local.feed = None
+    local.data_pause = 0
+    failures = 0
     try:
-        with closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True)) as db:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True, timeout=15)) as db:
             while not stop.is_set():
                 if not watch and not db.execute("select 1 from orders where paid is null and slug like ?",
                                                 (asset+"-%",)).fetchone():
@@ -817,13 +869,30 @@ def monitor(path, asset, strategy, stop, watch):
                     category, message = "clock_wait", f"[wait] {asset.upper()} | {exc}"
                 except NoLiquidityError as exc:
                     category, message = "liquidity", f"[skip] {asset.upper()} | {exc}"
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise
+                    print(f"[warn] {asset.upper()} | ledger busy, pausing entries", flush=True)
+                    local.data_pause = time.monotonic()+30
+                    stop.wait(5)
+                    continue
                 except ERRORS as exc:
                     category, message = "data_error", f"[warn] {asset.upper()} | {exc}"
+                if category == "data_error":
+                    failures += 1
+                    if failures >= 3:
+                        local.data_pause = time.monotonic()+30
+                        failures = 0
+                elif category != "clock_wait":
+                    failures = 0
                 elapsed = round((time.monotonic()-start)*1000, 2)
                 with db:
                     record(db, local.observed or asset, "cycle", category=category,
                            message=message, requests=local.timings, elapsed_ms=elapsed,
-                           source=local.source, ws_error=local.feed.error if local.feed else None)
+                           source=local.source, strategy=strategy,
+                           data_pause_s=max(0, local.data_pause-time.monotonic()),
+                           stream=local.feed.status() if local.feed else None,
+                           ws_error=local.feed.error if local.feed else None)
                 print(message, flush=True)
                 if local.shadow:
                     shadow(db, *local.shadow)
@@ -916,7 +985,7 @@ def main(args):
     try:
         recover(db)
         if not opts.once:
-            with account_heartbeat(db):
+            with account_heartbeat(db, strategy=opts.strategy):
                 return parallel(db, assets, opts.strategy)
         local.running = True
         local.feed = None
@@ -933,13 +1002,17 @@ def main(args):
 
 
 def account_line(state):
+    rates = (f"W {state['win_pct']:.2f}% / L {state['loss_pct']:.2f}%"
+             if state["win_pct"] is not None else "rates pending")
     return (f"[account] cash ${state['cash']:.2f} | held ${state['unsettled_cost']:.2f} | "
+            f"reserved ${state['reserved']:.2f} | pending ${state['awaiting_settlement']:.2f} | "
             f"open {state['open_positions']}/{state['max_positions']} | "
-            f"P&L ${state['realized']:+.2f} | fees ${state['fees']:.4f} | W/L {state['wins']}/{state['losses']}")
+            f"P&L ${state['realized']:+.2f} | fees ${state['fees']:.4f} | "
+            f"W/L {state['wins']}/{state['losses']} ({rates})")
 
 
 @contextmanager
-def account_heartbeat(db, interval=30):
+def account_heartbeat(db, interval=30, strategy=None):
     # Keep the single writer on the trading thread. Slow public requests must
     # not prevent a periodic account report, and the reporter cannot trade.
     path = Path(db.execute('pragma database_list').fetchone()[2])
@@ -951,7 +1024,10 @@ def account_heartbeat(db, interval=30):
                 while not stop.wait(max(0, deadline-time.monotonic())):
                     try:
                         print(account_line(summary(reader)), flush=True)
-                    except sqlite3.Error:
+                        if strategy:
+                            from .research import progress
+                            print(progress(reader, strategy), flush=True)
+                    except (sqlite3.Error, *ERRORS):
                         print('[warn] Account report unavailable; retrying next interval', flush=True)
                     deadline = max(deadline+interval, time.monotonic()+.001)
         except sqlite3.Error:

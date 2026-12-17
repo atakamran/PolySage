@@ -2,10 +2,33 @@
 import atexit
 import io
 import ssl
+import time
+from email.utils import parsedate_to_datetime
 import threading
 from urllib.error import HTTPError, URLError
 
 import requests
+
+
+_cooldowns = {}
+_guard = threading.Lock()
+
+
+def check_limit(host):
+    with _guard:
+        wait = _cooldowns.get(host, 0) - time.monotonic()
+    if wait > 0:
+        raise OSError(f"{host} public HTTP cooldown ({wait:.1f}s)")
+
+
+def defer(host, headers, default):
+    raw = (headers or {}).get("Retry-After", "")
+    try:
+        seconds = int(raw) if raw.isdigit() else parsedate_to_datetime(raw).timestamp()-time.time()
+    except (ValueError, OverflowError, TypeError, OSError):
+        seconds = default
+    with _guard:
+        _cooldowns[host] = max(_cooldowns.get(host, 0), time.monotonic()+max(1, seconds))
 
 
 class PublicOnlyAuth(requests.auth.AuthBase):
