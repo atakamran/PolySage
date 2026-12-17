@@ -37,6 +37,14 @@ class BookTimingError(ValueError):
     """A quote was received outside its usable time window."""
 
 
+class StaleBookError(BookTimingError):
+    """Reacquire depth; old depth does not establish a faulty exchange clock."""
+
+
+class ClockUnavailableError(BookTimingError):
+    """Expected wait while a failed calibration is backing off."""
+
+
 class NoLiquidityError(ValueError):
     """A valid snapshot lacks liquidity suitable for the configured entry."""
 
@@ -56,8 +64,9 @@ class MarketClock(threading.local):
     def sync(self):
         # Bound the exchange's whole-second timestamp by each request's
         # send and receive times. Use the upper bound for conservative ages.
-        if time.monotonic() < self.retry_after:
-            raise BookTimingError("Exchange clock calibration cooling down; retry shortly")
+        instant = time.monotonic()
+        if instant < self.retry_after:
+            raise ClockUnavailableError(f"Exchange clock retry in {self.retry_after-instant:.0f}s")
         # Back off failed attempts, including transport errors, across coins.
         self.retry_after = float("inf")
         try:
@@ -199,8 +208,17 @@ def get(url, *, book_tokens=None):
         request.data = json.dumps([dict(token_id=t) for t in book_tokens]).encode()
         request.add_header('Content-Type', 'application/json')
     fast = getattr(local, "running", False)
-    timeout = (2 if parts.path in ("/time", "/book", "/books") else 4) if fast else 15
+    connect, read = (5, 2 if parts.path in ("/time", "/book", "/books") else 8)
+    deadline = getattr(local, 'request_deadline', None)
     for attempt in range(2):
+        timeout = (connect, read) if fast else 15
+        if deadline is not None:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
+            # Budget both connection/TLS setup and the response read. Requests
+            # uses separate socket timeouts, not an overall request deadline.
+            timeout = (min(connect, remaining/2), min(read, remaining/2))
         sent = time.monotonic()
         try:
             with urlopen(request, timeout=timeout) as response:
@@ -215,15 +233,23 @@ def get(url, *, book_tokens=None):
             if isinstance(reason, ssl.SSLCertVerificationError):
                 raise OSError(f"market data {endpoint}: TLS certificate verification failed; "
                               "check system clock and trusted CA certificates") from error
+            public_http.close()  # discard failed pooled sockets before reconnecting
+            if deadline is not None and time.monotonic() >= deadline:
+                raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded") from error
             if attempt == 1:
                 kind = "connection/TLS timed out" if isinstance(reason, TimeoutError) else "connection/TLS failed"
+                description = (f"{timeout[0]:g}s connect / {timeout[1]:g}s read"
+                               if isinstance(timeout, tuple) else f"{timeout}s")
                 raise OSError(f"market data {endpoint}: {kind} after 2 attempts "
-                              f"({timeout}s timeout); check network/proxy connectivity") from error
+                              f"({description} timeout); check network/proxy connectivity") from error
 
         finally:
             if hasattr(local, "timings"):
                 local.timings.append((parts.hostname+parts.path, round((time.monotonic()-sent)*1000, 2)))
-        time.sleep(.15 if fast else 1)
+        delay = .15 if fast else 1
+        if deadline is not None and deadline-time.monotonic() <= delay:
+            raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
+        time.sleep(delay)
 
 
 def array(value):
@@ -277,7 +303,7 @@ def parse_book(b, token, after=0):
         raise BookTimingError(f"Book timestamp is {-age:.3f}s ahead of local clock; "
                          "synchronize system time before paper trading")
     if age > 2:
-        raise BookTimingError(f"Book is stale (age={age:.3f}s, maximum=2s); "
+        raise StaleBookError(f"Book is stale (age={age:.3f}s, maximum=2s); "
                          "check connection latency and system clock")
     if ts < after:
         raise BookTimingError("Book predates simulated order arrival; waiting for a new snapshot")
@@ -485,7 +511,7 @@ def observe(asset="btc", *, prediction=None):
         raise ValueError("Wrong book condition")
     now = clock.now()
     if any(not 0 <= now-q["ts"] <= 2 for q in quotes.values()):
-        raise BookTimingError("Batch books expired before decision")
+        raise StaleBookError("Batch books expired before decision")
     if now >= end:
         raise BookTimingError("Market expired during snapshot")
     result = slug, tokens, end, rate, quotes
@@ -494,11 +520,16 @@ def observe(asset="btc", *, prediction=None):
 
 def snapshot(asset="btc", *, prediction=None):
     if time.monotonic() < clock.retry_after:
-        raise BookTimingError("Exchange clock calibration cooling down; retry shortly")
+        raise ClockUnavailableError(f"Exchange clock retry in {clock.retry_after-time.monotonic():.0f}s")
     if clock.synced is not None and time.monotonic()-clock.synced >= 60:
         clock.sync()
     acquire = lambda: observe(asset, prediction=prediction) if prediction else observe(asset)
     try:
+        return acquire()
+    except StaleBookError:
+        # Refresh prediction and both books together. Do not create extra time
+        # requests/cooldowns because the exchange returned an old depth sample.
+        time.sleep(.15)
         return acquire()
     except BookTimingError:
         # Discard both quotes. Never reuse a rejected book after clock recovery.
@@ -612,6 +643,31 @@ def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
         release(db, slug, reason="interrupted execution")
 
 
+@contextmanager
+def request_budget(deadline):
+    previous = getattr(local, 'request_deadline', None)
+    local.request_deadline = deadline if previous is None else min(deadline, previous)
+    try:
+        yield
+    finally:
+        local.request_deadline = previous
+
+
+def arrival_book(token, after, initial):
+    feed = getattr(local, 'feed', None)
+    if feed:
+        row = feed.read().get(token)
+        if row and row.get('market') == initial.get('condition'):
+            try:
+                # Execution needs the arrival book's own order parameters.
+                # A tick change can make the original limit off-grid; do not
+                # overwrite it with decision-time metadata or invent missing fields.
+                return parse_book(row, token, after)
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                pass  # missing, invalid or pre-arrival WS depth requires fresh REST
+    return book(token, after)
+
+
 def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
            minimum_depth, arrival, started):
     time.sleep(execution.DELAY)
@@ -624,7 +680,8 @@ def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
             try:
                 if time.monotonic() >= deadline:
                     raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
-                fresh = book(tokens[side], arrival)
+                with request_budget(deadline):
+                    fresh = arrival_book(tokens[side], arrival, q)
                 if time.monotonic() > deadline:
                     raise BookTimingError("Post-arrival snapshot acquisition deadline exceeded")
                 break
@@ -756,6 +813,8 @@ def monitor(path, asset, strategy, stop, watch):
                         category = "data_error"
                     if "shared account exposure" in decision:
                         category = "exposure"
+                except ClockUnavailableError as exc:
+                    category, message = "clock_wait", f"[wait] {asset.upper()} | {exc}"
                 except NoLiquidityError as exc:
                     category, message = "liquidity", f"[skip] {asset.upper()} | {exc}"
                 except ERRORS as exc:
@@ -975,6 +1034,9 @@ def _run_cycles(db, once, assets, strategy):
                 decision = cycle(db, asset, strategy=strategy)
                 if clock.synced != previous_sync:
                     print(f"[clock] exchange time calibrated; conservative uncertainty {clock.uncertainty:.3f}s", flush=True)
+            except ClockUnavailableError as error:
+                print(f"[wait] {asset.upper()} | {error}", flush=True)
+                failed = True
             except NoLiquidityError as error:
                 print(f"[skip] {asset.upper()} | {error}", flush=True)
                 failed = True

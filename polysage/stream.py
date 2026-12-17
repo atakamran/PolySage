@@ -55,7 +55,7 @@ class Feed:
         with self.lock:
             self.rows.clear()
         if self.worker.is_alive():
-            self.worker.join(timeout=3)
+            self.worker.join(timeout=6)
 
     def run(self):
         import websocket
@@ -63,7 +63,8 @@ class Feed:
         while not self.stop.is_set():
             ws = None
             try:
-                ws = websocket.create_connection(URL, timeout=2, redirect_limit=0)
+                ws = websocket.create_connection(URL, timeout=5, redirect_limit=0)
+                ws.settimeout(2)  # short reads/heartbeat after a slower TLS setup
                 ws.send(json.dumps(dict(type="market", assets_ids=self.tokens)))
                 with self.lock:
                     self.connections += 1

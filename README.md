@@ -181,28 +181,46 @@ resubscription. It exits unsuccessfully if the actual exchange cannot be checked
 See [current readiness evidence](docs/readiness-2026-12-17.md) for verified
 results and remaining external requirements.
 
-Public requests identify themselves as PolySage and request JSON. Each request
-uses a 15-second socket timeout and retries a connection/TLS failure once after
-one second. HTTP errors (including 403), certificate validation failures and
-invalid JSON are not retried within the request. TLS verification stays enabled.
+Public requests identify themselves as PolySage and request JSON. Continuous
+workers allow five seconds for connection/TLS setup, then two seconds for
+clock/book reads or eight seconds for metadata/predictor reads. A failed pooled
+connection is discarded before one retry after 150 ms. Diagnostic requests
+retain their 15-second socket timeout and one-second retry delay. HTTP errors
+(including 403), certificate validation failures and invalid JSON are not
+retried within the request. TLS verification stays enabled.
 `NO TRADE market data ...` identifies the failing host and endpoint: a persistent
 403 means public API access is still denied; a timeout means the connection did
 not complete. Check local network/proxy connectivity for persistent failures.
-The loop skips failed cycles and keeps the same account; delayed or stale books
-still fail the existing freshness checks. Restart the runner to load code changes:
+The loop skips failed cycles and keeps the same account. It retries on the next
+cycle when internet returns; a connection failure does not stop the runner or
+reset its account. WebSocket subscriptions reconnect with bounded backoff,
+discard old depth and resubscribe. Empty bids/asks are liquidity skips and are
+checked again on subsequent cycles; reconnecting cannot create missing liquidity.
+Delayed or stale books still fail the existing freshness checks. Restart once
+to load code changes (subsequent internet recovery needs no restart):
 
     python run.py paper
 
 Use --probe to fetch both books without opening the account. The runner uses
-the public batch order-book endpoint for both outcomes. On a timing failure it
-samples the public CLOB clock, discards the original observation and requests a
-fresh prediction and pair. It still rejects
-stale data and wrong tokens. Restart older processes to load this change.
+the public batch order-book endpoint for both outcomes. Stale depth reacquires
+the prediction and both books once without unnecessary clock requests; future
+timestamps and other clock errors still trigger clock recovery. It still rejects
+stale data and wrong tokens.
 The clock samples use a conservative upper time bound. They aim for 900 ms
 precision and accept bounds up to two seconds when the public endpoint's
 whole-second timestamps and network latency prevent tighter calibration.
 This does not extend the book freshness limit: uncertainty makes quotes age
-more conservatively. Failed calibration backs off for 15 seconds across coins.
+more conservatively. Each worker backs off failed calibration for 15 seconds;
+the countdown is an expected `WAIT`, while the underlying connection failure
+is still reported. HTTP and WebSocket connections use independent worker state.
+
+Arrival checks can use a complete matching WebSocket book received at or after
+simulated arrival, including its own tick/minimum-order metadata, with the same
+depth, price and two-second age checks. Missing order metadata, invalid or
+missing WS depth falls back to REST. Arrival REST attempts and retries
+share the existing acquisition deadline; the runner also rejects any response
+received after it. Socket-stage timeouts are not a strict wall-clock cap on DNS
+or a slow streaming response, so the final deadline check remains mandatory.
 
 If the error still says the book timestamp is ahead of the local clock, synchronize
 Windows time. A stopped Windows Time service requires an Administrator

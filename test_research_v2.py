@@ -70,6 +70,8 @@ class ExecutionTests(unittest.TestCase):
         class Socket:
             def __init__(self, generation):
                 self.generation, self.sent = generation, False
+            def settimeout(self, timeout):
+                pass
             def send(self, raw):
                 subscription = json.loads(raw)
                 if subscription != dict(type="market", assets_ids=["1", "2"]):

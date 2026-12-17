@@ -43,6 +43,14 @@ Stop an already running old process with Ctrl+C before restarting it to load the
 
 Changes were developed on `codex/paper-http-recovery`; no deployment or real-order execution was performed. The final full suite passed 105 tests. Independent review's three important findings (collector locking, replay reservations and label starvation) were reproduced and fixed with regression tests; the full suite passed after the fixes.
 
+## Follow-up: internet and liquidity recovery
+
+The network-recovery update passes 117 tests with warnings as errors. Controlled regressions cover slow TLS setup, a six-second metadata read, arrival deadline exhaustion/restoration, stale-depth reacquisition without unnecessary clock calibration, cooldown WAIT logging, fresh WS arrival fills, invalid/pre-arrival WS fallback, tick changes and missing WS order metadata, empty depth followed by an internet outage and restored data on the same account, and reconnecting/resubscribing a failed WebSocket. WS execution requires its own tick/minimum-order fields; it cannot overwrite a new tick with the decision-time tick. Missing fields require REST. Account identity, cash and all price/depth/freshness guards are preserved.
+
+Live `data/ws-network-recovery.json` verified all four assets with fresh book pairs on two connection generations. The contemporaneous REST probe verified SOL/XRP; BTC had empty bids and ETH returned an incomplete batch, which were rejected. Genuine empty liquidity and unavailable feeds remain skips/cancellations, not synthetic fills. Network outages do not terminate the monitor; it retries after connection recovery without resetting the ledger. One restart is required to load these code changes into an older process.
+
+The subsequent isolated 60-second forward check (`data/forward_20261217T143642Z/report.json`) ended after 86.7 seconds including in-flight requests/shutdown: 12 timeout/data-error cycles, no valid observations or fills, $100 preserved. It does not establish uninterrupted HTTP access or recovered trading throughput. Physical WAN disconnection was not induced; interruption/recovery is covered by controlled regressions and separate real WS resubscription evidence. Independent review found no critical/important issues; the request-stage timeout limitation remains documented, and the final arrival deadline rejects late responses.
+
 ## Remaining live gates
 
 Authorized Chainlink is not connected: no Chainlink key was present in the configuration inspection. Only presence booleans were reported; no secret values were exposed or used for authentication. Current [PolyBolt requirements](https://docs.polymarket.com/migrate/rtds-to-polybolt) require CLOB authentication and an entitled Chainlink API key. Binance proxy predictions remain explicitly uncalibrated and are never used as official settlement evidence.
