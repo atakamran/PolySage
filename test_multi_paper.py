@@ -43,11 +43,12 @@ class MultiPaperTests(unittest.TestCase):
         self.assertIn("[wait] XRP", " ".join(str(c) for c in output.call_args_list))
         self.assertEqual(p.summary(self.db)["cash"], 100)
 
-    def test_shared_cash_prevents_second_coin_exposure(self):
+    def test_shared_cash_allows_independent_coin_exposure(self):
         now = p.clock.now()
         self.assertTrue(p.fill(self.db, "btc-updown-5m-1", "UP", "1", now+60, p.D(".8"), p.D(".05")))
-        self.assertFalse(p.fill(self.db, "eth-updown-5m-1", "DOWN", "2", now+60, p.D(".8"), p.D(".01")))
-        self.assertEqual(self.db.execute("select count(*) from orders").fetchone()[0], 1)
+        self.assertTrue(p.fill(self.db, "eth-updown-5m-1", "DOWN", "2", now+60, p.D(".8"), p.D(".01")))
+        self.assertEqual(self.db.execute("select count(*) from orders").fetchone()[0], 2)
+        self.assertEqual(p.summary(self.db)["cash"], 91.952)
 
     def test_probe_checks_all_assets_without_account(self):
         result = ("slug", {}, 1800000300, p.D(".01"), {})

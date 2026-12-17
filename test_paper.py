@@ -161,9 +161,9 @@ class PaperTests(unittest.TestCase):
     def test_loss_stop(self):
         self.buy()
         with self.db:
-            self.db.execute("update orders set paid=0,settled=?", (p.time.time(),))
+            self.db.execute("update orders set cost=19000000,paid=0,settled=?", (p.time.time(),))
         p.fill(self.db, "t", "UP", "2", p.time.time()+10, p.D(".75"), p.D(".05"))
-        self.assertEqual(p.summary(self.db)["cash"], 95.96)
+        self.assertEqual(p.summary(self.db)["cash"], 81)
 
     def test_stale_depth(self):
         with patch.object(p, "get", return_value=dict(timestamp="1", asset_id="1")):

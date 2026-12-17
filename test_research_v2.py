@@ -1,6 +1,8 @@
+import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -47,6 +49,60 @@ class ExecutionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             feed.accept(event | dict(market="wrong"))
 
+    def test_reconnect_cannot_repopulate_from_old_connection(self):
+        feed = Feed(["1", "2"], "condition")
+        event = dict(asset_id="1", market="condition", timestamp="1", event_type="book")
+        feed.accept(event)
+        feed.reconnect()
+        feed.accept(event | dict(timestamp="2"))
+        self.assertFalse(feed.read())
+
+    def test_close_clears_depth_even_without_started_worker(self):
+        feed = Feed(["1", "2"], "condition")
+        feed.accept(dict(asset_id="1", market="condition", timestamp="1", event_type="book"))
+        feed.close()
+        self.assertFalse(feed.read())
+
+    def test_disconnect_resubscribes_and_replaces_both_old_books(self):
+        import websocket
+        first_seen, disconnect, second_seen = threading.Event(), threading.Event(), threading.Event()
+        feed = Feed(["1", "2"], "condition")
+        class Socket:
+            def __init__(self, generation):
+                self.generation, self.sent = generation, False
+            def send(self, raw):
+                subscription = json.loads(raw)
+                if subscription != dict(type="market", assets_ids=["1", "2"]):
+                    raise ValueError("Wrong subscription")
+            def recv(self):
+                if not self.sent:
+                    self.sent = True
+                    return json.dumps([dict(event_type="book", asset_id=t, market="condition",
+                                            timestamp=str(self.generation)) for t in ("1", "2")])
+                if self.generation == 1:
+                    first_seen.set()
+                    if not disconnect.wait(3):
+                        raise TimeoutError("Test did not trigger disconnect")
+                    raise ConnectionResetError("network disconnected")
+                second_seen.set()
+                feed.stop.wait(.01)
+                raise websocket.WebSocketTimeoutException()
+            def close(self, **kwargs):
+                pass
+        with patch.object(websocket, "create_connection", side_effect=[Socket(1), Socket(2)]):
+            feed.worker.start()
+            try:
+                self.assertTrue(first_seen.wait(3))
+                self.assertEqual({e["timestamp"] for e in feed.read().values()}, {"1"})
+                disconnect.set()
+                self.assertTrue(second_seen.wait(4))
+                self.assertEqual(set(feed.read()), {"1", "2"})
+                self.assertEqual({e["timestamp"] for e in feed.read().values()}, {"2"})
+                self.assertEqual(feed.status()["connections"], 2)
+            finally:
+                disconnect.set()
+                feed.close()
+
 
 class AccountTests(unittest.TestCase):
     def setUp(self):
@@ -63,13 +119,13 @@ class AccountTests(unittest.TestCase):
                 barrier.wait(timeout=5)
                 return p.reserve(db, asset, 3000000)
         with ThreadPoolExecutor(4) as pool:
-            self.assertEqual(sum(pool.map(order, p.ASSETS)), 1)
-        self.assertEqual(p.summary(self.db)["cash"], 97)
-        self.assertEqual(p.summary(self.db)["reserved"], 3)
+            self.assertEqual(sum(pool.map(order, p.ASSETS)), 4)
+        self.assertEqual(p.summary(self.db)["cash"], 88)
+        self.assertEqual(p.summary(self.db)["reserved"], 12)
         p.recover(self.db)
         p.recover(self.db)
         self.assertEqual(p.summary(self.db)["cash"], 100)
-        self.assertEqual(self.db.execute("select count(*) from events where kind='cancel'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("select count(*) from events where kind='cancel'").fetchone()[0], 4)
 
     def test_pending_exposure_never_spendable(self):
         with patch.object(p.clock, "now", return_value=100):
@@ -79,7 +135,9 @@ class AccountTests(unittest.TestCase):
             state = p.summary(self.db)
             self.assertEqual(state["awaiting_settlement"], 4.008)
             self.assertEqual(state["cash"], 95.992)
-            self.assertFalse(p.reserve(self.db, "btc", 2000000))
+            self.assertTrue(p.reserve(self.db, "btc", 2000000))
+            self.assertEqual(p.summary(self.db)["cash"], 93.992)
+            self.assertFalse(p.reserve(self.db, "eth", 2000000))
 
     def test_workers_do_not_wait_for_slow_asset(self):
         stop, blocked, fast = threading.Event(), threading.Event(), threading.Event()
@@ -101,9 +159,51 @@ class AccountTests(unittest.TestCase):
 
 
 class ResearchTests(unittest.TestCase):
+    def test_unresolved_markets_do_not_starve_newer_labels(self):
+        with tempfile.TemporaryDirectory() as folder, closing(p.account(Path(folder)/"account")) as db:
+            tokens = {"UP":"1", "DOWN":"2"}
+            with db:
+                for start in range(0, 2700, 300):
+                    p.record(db, f"btc-updown-5m-{start}", "snapshot", tokens=tokens)
+            def market(slug):
+                final = slug.endswith("-2400")
+                return dict(closed=final, outcomePrices=["1", "0"],
+                            resolutionStatus="resolved" if final else "active",
+                            resolutionMechanism="oracle"), tokens
+            with patch.object(p, "market", side_effect=market):
+                research.collect(db, limit=8)
+                research.collect(db, limit=8)
+            self.assertEqual(research.labels(db)["btc-updown-5m-2400"][0], "UP")
+
+    def test_label_network_wait_does_not_block_trading_writer(self):
+        with tempfile.TemporaryDirectory() as folder, closing(p.account(Path(folder)/"account")) as db:
+            path = Path(folder)/"account"/"account.db"
+            tokens = {"UP":"1", "DOWN":"2"}
+            with db:
+                for start in (0, 300, 600):
+                    p.record(db, f"btc-updown-5m-{start}", "snapshot", tokens=tokens)
+            entered, wrote = threading.Event(), threading.Event()
+            def write():
+                self.assertTrue(entered.wait(3))
+                with closing(sqlite3.connect(path, timeout=2)) as writer, writer:
+                    writer.execute("begin immediate")
+                    p.record(writer, "eth", "cycle", category="WAIT")
+                    wrote.set()
+            def market(slug):
+                entered.set()
+                self.assertTrue(wrote.wait(3))
+                return dict(closed=True, outcomePrices=["1", "0"],
+                            resolutionStatus="resolved", resolutionMechanism="oracle"), tokens
+            with ThreadPoolExecutor(1) as pool, patch.object(p, "market", side_effect=market):
+                writer = pool.submit(write)
+                research.collect(db, limit=1)
+                writer.result(timeout=3)
+            self.assertEqual(db.execute("select count(*) from events where kind='official-label'").fetchone()[0], 1)
+            self.assertEqual(db.execute("select count(*) from events where kind='cycle'").fetchone()[0], 1)
+
     def test_fold_purges_unresolved_labels_and_same_window_assets(self):
         rows = [dict(start=i*300, resolved=(i+1)*300+30, y=y)
-                for i in range(141) for y in (0,1)]
+                for i in range(143) for y in (0,1)]
         rows[0]["resolved"] = 999999
         first, second = research.folds(rows)
         train, cal, test = first
@@ -111,6 +211,8 @@ class ResearchTests(unittest.TestCase):
         self.assertLess(max(r["resolved"] for r in train), min(r["start"] for r in cal))
         self.assertLess(max(r["resolved"] for r in cal), min(r["start"] for r in test))
         self.assertEqual(len(test), 40)
+        self.assertGreaterEqual(len({r["start"] for r in train}), 90)
+        self.assertGreaterEqual(len({r["start"] for r in cal}), 30)
         self.assertEqual(len(second[2]), 2)
         self.assertIsNone(research.evaluate(rows[:50])["promoted"])
 

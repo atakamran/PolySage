@@ -1,6 +1,9 @@
 """Offline, prequential evaluation. Never imports credentials or writes orders."""
 import argparse
 import hashlib
+import heapq
+import inspect
+import itertools
 import json
 import math
 import random
@@ -8,7 +11,7 @@ from importlib.metadata import version
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_HALF_UP
 from statistics import mean
 
 from . import execution, paper
@@ -26,25 +29,39 @@ def labels(db):
     return outcomes
 
 
-def collect(db, limit=100):
+def collect(db, limit=100, stop=None):
     """Backfill even abstained markets. Availability time is when resolution was observed."""
     known = labels(db)
     count = 0
-    for slug, raw in db.execute("select slug,detail from events where kind='snapshot' order by rowid"):
+    # Finish the read before any network wait. A live SQLite cursor can block
+    # trading commits and deadlock the subsequent read-to-write lock upgrade.
+    candidates = db.execute("""select e.slug,json_extract(e.detail,'$.tokens') from events e
+        left join (select slug,max(rowid) checked from events where kind='label-check' group by slug) c
+        on c.slug=e.slug where e.rowid in (select min(rowid) from events where kind='snapshot'
+        and json_type(detail,'$.tokens')='object' group by slug)
+        order by coalesce(c.checked,0),e.rowid""").fetchall()
+    for slug, raw in candidates:
+        if stop is not None and stop.is_set():
+            break
         if slug in known:
             continue
-        tokens = json.loads(raw).get("tokens")
+        tokens = json.loads(raw)
         if not tokens or int(slug.split("-")[-1])+300 > paper.clock.now():
             continue
         known[slug] = None
+        winner, mapped = None, None
         try:
             market, mapped = paper.market(slug)
             winner = paper.winner_of(market, mapped)
-            if winner and tokens == mapped:
-                with db:
-                    paper.record(db, slug, "official-label", winner=winner, tokens=mapped)
         except paper.ERRORS as error:
             print(slug, str(error))
+        with db:
+            db.execute("begin immediate")
+            # Persist attempt ordering, including errors/unresolved outcomes,
+            # so a bounded batch cannot starve later resolved observations.
+            paper.record(db, slug, "label-check", resolved=bool(winner and tokens == mapped))
+            if winner and tokens == mapped and slug not in labels(db):
+                paper.record(db, slug, "official-label", winner=winner, tokens=mapped)
         count += 1
         if count >= limit:
             break
@@ -98,7 +115,10 @@ def fit(train, calibration, test):
     from sklearn.preprocessing import StandardScaler
     from lightgbm import LGBMClassifier
     from xgboost import XGBClassifier
-    models = dict(logistic=make_pipeline(StandardScaler(), LogisticRegression(C=.1)),
+    # sklearn 1.10 renamed inverse regularization C to alpha. Preserve the
+    # same strength while supporting the declared >=1.5 dependency range.
+    regularization = {"alpha":10.0} if "alpha" in inspect.signature(LogisticRegression).parameters else {"C":.1}
+    models = dict(logistic=make_pipeline(StandardScaler(), LogisticRegression(**regularization)),
                   lightgbm=LGBMClassifier(n_estimators=40, num_leaves=5, learning_rate=.05,
                                           n_jobs=1, random_state=42, verbosity=-1),
                   xgboost=XGBClassifier(n_estimators=40, max_depth=2, learning_rate=.05,
@@ -130,12 +150,14 @@ def fit(train, calibration, test):
 def folds(rows):
     # Hold all assets from the same five-minute window together.
     windows = sorted({r["start"] for r in rows})
-    for i in range(120, len(windows), 20):
-        split, cutoff = windows[i-30], windows[i]
+    # Leave an extra candidate window on each side for label-availability purge.
+    for i in range(122, len(windows), 20):
+        split, cutoff = windows[i-31], windows[i]
         train = [r for r in rows if r["start"] < split and r["resolved"] < split]
         cal = [r for r in rows if split <= r["start"] < cutoff and r["resolved"] < cutoff]
         test = [r for r in rows if r["start"] in windows[i:i+20]]
-        if all(len({r["y"] for r in part}) == 2 for part in (train, cal)):
+        if (len({r["start"] for r in train}) >= 90 and len({r["start"] for r in cal}) >= 30
+                and all(len({r["y"] for r in part}) == 2 for part in (train, cal))):
             yield train, cal, test
 
 
@@ -160,12 +182,60 @@ def score(rows, probs):
 
 
 def replay(rows, probabilities=None):
-    cash = peak = D(100)
+    equity = peak = D(100)
     dd = D(0)
     profits, trades = [], []
     reasons = Counter()
-    release = daily = day = 0
-    for i, r in enumerate(rows):
+    pending, reserved, purchased, daily = {}, {}, set(), defaultdict(lambda: D(0))
+    serial = itertools.count(len(rows))
+    events = [(r["at"], 2, i, "decision", (i, r)) for i, r in enumerate(rows)]
+    heapq.heapify(events)
+    def push(instant, priority, kind, payload):
+        heapq.heappush(events, (instant, priority, next(serial), kind, payload))
+    def risk(cost, instant):
+        exposure = sum((item[1] for item in pending.values()), D(0))+sum(reserved.values(), D(0))
+        units = lambda value: int(value*paper.UNIT)
+        return paper.budget_reason(units(cost), cash=units(equity-exposure), exposure=units(exposure),
+                                   today=units(daily[int(instant//86400)]), drawdown=units(peak-equity),
+                                   slots=len(pending)+len(reserved))
+
+    while events:
+        instant, _, _, kind, payload = heapq.heappop(events)
+        if kind == "settlement":
+            r, cost, side = payload
+            pending.pop(r["asset"])
+            profit = (D(5) if (side == "UP") == bool(r["y"]) else D(0))-cost
+            equity += profit
+            daily[int(instant//86400)] += profit
+            peak = max(peak, equity)
+            dd = max(dd, peak-equity)
+            profits.append(float(profit))
+            trades.append(r)
+            continue
+        if kind == "arrival":
+            r, side, floor, depth = payload
+            maximum = reserved.pop(r["asset"])
+            a, rate, end = r["arrival"], D(r["rate"]), r["start"]+300
+            q, initial = a["quotes"][side], r["quotes"][side]
+            if (D(q["ask"]) < floor or D(q["size"]) < depth
+                    or q.get("condition") != initial.get("condition")):
+                reasons["arrival price or depth"] += 1
+                continue
+            match = execution.execute(q, limit=initial["ask"], rate=rate,
+                                      arrival=r["at"]+execution.DELAY, received=instant, expiry=end)
+            if not match:
+                reasons["FOK rejected"] += 1
+                continue
+            cost = match["gross"]+match["fee"]
+            if cost > maximum or risk(cost, instant):
+                reasons["risk"] += 1
+                continue
+            pending[r["asset"]] = (r, cost, side)
+            purchased.add((r["asset"], r["start"]))
+            push(r["resolved"], 0, "settlement", (r, cost, side))
+            continue
+
+        i, r = payload
         a = r["arrival"]
         if not a or not r["rate"]:
             reasons["missing paired depth"] += 1
@@ -182,34 +252,17 @@ def replay(rows, probabilities=None):
         if why:
             reasons[why[-1].split(" ")[0]] += 1
             continue
-        if r["at"] < release:
+        key = (r["asset"], r["start"])
+        if key in purchased or r["asset"] in pending or r["asset"] in reserved:
             reasons["shared exposure"] += 1
             continue
-        q = a["quotes"][side]
-        if D(q["ask"]) < floor or D(q["size"]) < depth:
-            reasons["arrival price or depth"] += 1
-            continue
-        match = execution.execute(q, limit=quotes[side]["ask"], rate=rate,
-                                  arrival=r["at"]+execution.DELAY, received=a["received"], expiry=end)
-        if not match:
-            reasons["FOK rejected"] += 1
-            continue
-        cost = match["gross"]+match["fee"]
-        if int(r["at"]//86400) != day:
-            daily = 0
-        if cost > min(cash, 5) or daily-cost < -5 or peak-cash+cost > 10:
+        price = quotes[side]["ask"]
+        maximum = 5*price+(5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
+        if risk(maximum, instant):
             reasons["risk"] += 1
             continue
-        release = r["resolved"]
-        profit = (5 if (side=="UP")==bool(r["y"]) else 0)-cost
-        if int(release//86400) != day:
-            day, daily = int(release//86400), 0
-        daily += profit
-        cash += profit
-        peak = max(peak, cash)
-        dd = max(dd, peak-cash)
-        profits.append(float(profit))
-        trades.append(r)
+        reserved[r["asset"]] = maximum
+        push(a["received"], 1, "arrival", (r, side, floor, depth))
     losses = -sum(p for p in profits if p < 0)
     groups = {}
     for key in ("asset", "regime"):
@@ -295,10 +348,30 @@ def telemetry(db):
     return result
 
 
+def check_ml():
+    """Exercise real fitting, calibration and bootstrap paths; never promote fixtures."""
+    rng = random.Random(7)
+    rows = []
+    for i in range(150):
+        x = [rng.random() for _ in FEATURES]
+        rows.append(dict(start=i*300, x=x, y=int(x[0]+x[2]+rng.random() > 1.5)))
+    models = {}
+    for name, probabilities, bands in fit(rows[:90], rows[90:120], rows[120:]):
+        if len(probabilities) != 30 or not all(math.isfinite(p) and 0 <= p <= 1 for p in probabilities):
+            raise RuntimeError(f"Invalid runtime predictions from {name}")
+        models[name] = dict(predictions=len(probabilities), sensitivity_bands=sum(b is not None for b in bands))
+    return dict(status="runtime validated", evidence="synthetic runtime fixtures only; no trading-performance evidence",
+                libraries={n:version(n) for n in ("scikit-learn", "lightgbm", "xgboost", "numpy", "scipy")}, models=models)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--collect-labels", action="store_true")
+    parser.add_argument("--check-ml", action="store_true", help="fit/calibrate/predict all real ML libraries using runtime fixtures")
     args = parser.parse_args()
+    if args.check_ml:
+        print(json.dumps(check_ml(), indent=2))
+        return
     path = (paper.ROOT/"account.db").as_uri()
     with closing(sqlite3.connect(path+("?mode=rw" if args.collect_labels else "?mode=ro"), uri=True)) as db:
         if args.collect_labels:
@@ -309,7 +382,10 @@ def main():
         categories = dict(db.execute("select json_extract(detail,'$.category'),count(*) from events where kind='cycle' group by 1"))
         print(json.dumps(dict(assets=telemetry(db), cycles=categories, events=dict(db.execute("select kind,count(*) from events group by kind")),
                               observed=db.execute("select count(distinct slug) from events where kind='snapshot'").fetchone()[0],
-                              samples=len(rows), account=paper.summary(db), evaluation=evaluate(rows)), indent=2))
+                              samples=len(rows), independent_windows=len({r["start"] for r in rows}),
+                              samples_by_asset=dict(Counter(r["asset"] for r in rows)),
+                              paired_depth_samples=sum(r["arrival"] is not None for r in rows),
+                              account=paper.summary(db), evaluation=evaluate(rows)), indent=2))
 
 
 if __name__ == "__main__":

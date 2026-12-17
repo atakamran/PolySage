@@ -24,6 +24,10 @@ from .public_http import urlopen
 ROOT = Path(__file__).resolve().parents[1] / "data" / "paper_v2"
 UNIT = 1000000
 START = 100 * UNIT
+# Paper-only capital policy: five shares per entry, one position per asset.
+MAX_ENTRY = 5 * UNIT
+MAX_EXPOSURE = DAILY_LOSS = MAX_DRAWDOWN = 20 * UNIT
+MAX_POSITIONS = 4
 D = Decimal
 ASSETS = ("btc", "eth", "sol", "xrp")
 fusion_engine = Fusion()
@@ -128,44 +132,54 @@ def summary(db):
 
 def _summary(db):
     exp, start = db.execute("select * from experiment").fetchone()
-    cash = peak = start
+    realized_equity = peak = start
     max_dd = active = expired = 0
     now = clock.now()
     day = int(now // 86400)
     daily = fees = pending = wins = losses = 0
-    for cost, fee, paid, settled, expiry in db.execute(
-            "select cost,fee,paid,settled,expiry from orders order by settled is null,settled,rowid"):
-        cash -= cost
+    unsettled = []
+    for slug, cost, fee, paid, settled, expiry in db.execute(
+            "select slug,cost,fee,paid,settled,expiry from orders order by settled is null,settled,rowid"):
         fees += fee
         if paid is None:
             pending += cost
+            unsettled.append((slug, expiry))
             if expiry <= now:
                 expired += cost
             else:
                 active += cost
         else:
-            cash += paid
-            peak = max(peak, cash)
-            max_dd = max(max_dd, peak-cash)
+            realized_equity += paid-cost
+            peak = max(peak, realized_equity)
+            max_dd = max(max_dd, peak-realized_equity)
             wins += paid > cost
             losses += paid < cost
             if int(settled // 86400) == day:
                 daily += paid - cost
     reserved = 0
-    if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
-        reserved = db.execute("select coalesce(sum(amount),0) from reservation").fetchone()[0]
+    for table in ("reservation", "reservations"):
+        if db.execute("select 1 from sqlite_master where name=?", (table,)).fetchone():
+            reserved += db.execute(f"select coalesce(sum(amount),0) from {table}").fetchone()[0]
     value = None if pending else 0
-    if active:
-        mark = db.execute("""select e.ts,e.detail from events e join orders o on o.slug=e.slug
-            where o.paid is null and e.kind='mark' order by e.rowid desc limit 1""").fetchone()
-        if mark and 0 <= now-mark[0] <= 2:
-            value = json.loads(mark[1])["bid_value"]
+    marks = []
+    for slug, expiry in unsettled:
+        mark = db.execute("select ts,detail from events where slug=? and kind='mark' order by rowid desc limit 1",
+                          (slug,)).fetchone()
+        if expiry <= now or not mark or not 0 <= now-mark[0] <= 2:
+            break
+        marks.append(json.loads(mark[1])["bid_value"])
+    else:
+        value = sum(marks)
+    cash = realized_equity-pending
     return dict(experiment=exp, initial=start/UNIT, cash=(cash-reserved)/UNIT, reserved=reserved/UNIT,
                 active_cost=active/UNIT, awaiting_settlement=expired/UNIT,
                 unrealized_value=value, max_drawdown=max_dd/UNIT,
-                unsettled_cost=pending/UNIT, equity_at_cost=(cash+pending)/UNIT,
-                realized=(cash+pending-start)/UNIT, fees=fees/UNIT, today=daily/UNIT,
-                drawdown=(peak-cash-pending)/UNIT, wins=wins, losses=losses,
+                unsettled_cost=pending/UNIT, equity_at_cost=realized_equity/UNIT,
+                realized=(realized_equity-start)/UNIT, fees=fees/UNIT, today=daily/UNIT,
+                drawdown=(peak-realized_equity)/UNIT, wins=wins, losses=losses,
+                open_positions=len(unsettled), max_positions=MAX_POSITIONS,
+                exposure_limit=MAX_EXPOSURE/UNIT, daily_loss_limit=DAILY_LOSS/UNIT,
+                drawdown_limit=MAX_DRAWDOWN/UNIT,
                 win_rate=wins/(wins+losses) if wins+losses else None)
 
 
@@ -305,32 +319,73 @@ def parse_book(b, token, after=0):
                 tick=tick, minimum=D(str(b["min_order_size"])), condition=b.get("market"))
 
 
+def risk_reason(db, slug, amount, state):
+    """Called under BEGIN IMMEDIATE; pending outcomes are always fully at risk."""
+    asset = slug.split("-", 1)[0]
+    positions = [s for s, in db.execute("select slug from orders where paid is null")]
+    reservations = [s for s, in db.execute("select slug from reservations")]
+    exposure = round((state["unsettled_cost"]+state["reserved"])*UNIT)
+    if db.execute("select 1 from orders where slug=?", (slug,)).fetchone():
+        return "market already purchased"
+    if any(s.split("-", 1)[0] == asset for s in positions+reservations):
+        return f"{asset.upper()} already held or reserved"
+    return budget_reason(amount, cash=round(state["cash"]*UNIT), exposure=exposure,
+                         today=round(state["today"]*UNIT), drawdown=round(state["drawdown"]*UNIT),
+                         slots=len(positions)+len(reservations))
+
+
+def budget_reason(amount, *, cash, exposure, today, drawdown, slots):
+    """Integer microdollars shared by online accounting and offline replay."""
+    if not 0 < amount <= MAX_ENTRY:
+        return "per-entry cost limit"
+    if slots >= MAX_POSITIONS:
+        return "maximum simultaneous positions"
+    if amount > cash:
+        return "insufficient available cash"
+    if exposure+amount > MAX_EXPOSURE:
+        return "aggregate exposure limit"
+    if today-exposure-amount < -DAILY_LOSS:
+        return "daily worst-case loss limit"
+    if drawdown+exposure+amount > MAX_DRAWDOWN:
+        return "worst-case drawdown limit"
+
+
+def reservation_schema(db):
+    # Add a new table without rewriting old orders or an interrupted v2 intent.
+    db.execute("""create table if not exists reservations(
+        slug text primary key, asset text not null unique,
+        amount integer not null check(amount>0))""")
+
+
 def reserve(db, slug, amount, **detail):
     with db:
         db.execute("begin immediate")
-        db.execute("create table if not exists reservation(slot integer primary key check(slot=1), slug text, amount integer)")
+        reservation_schema(db)
         state = summary(db)
-        if (not 0 < amount <= 5*UNIT or state["reserved"] or state["unsettled_cost"]
-                or amount > round(state["cash"]*UNIT)
-                or db.execute("select 1 from orders where slug=?", (slug,)).fetchone()):
-            record(db, slug, "skip-risk", reason="duplicate or exposure")
+        reason = risk_reason(db, slug, amount, state)
+        if reason:
+            record(db, slug, "skip-risk", reason=reason)
             return False
-        db.execute("insert into reservation values(1,?,?)", (slug, amount))
+        db.execute("insert into reservations values(?,?,?)", (slug, slug.split("-", 1)[0], amount))
         record(db, slug, "intent", version=execution.VERSION, tif="FOK", **detail)
     return True
 
 
 def release(db, slug, **detail):
     with db:
-        if db.execute("delete from reservation where slug=?", (slug,)).rowcount:
-            record(db, slug, "cancel", **detail)
+        db.execute("begin immediate")
+        for table in ("reservation", "reservations"):
+            if db.execute("select 1 from sqlite_master where name=?", (table,)).fetchone():
+                if db.execute(f"delete from {table} where slug=?", (slug,)).rowcount:
+                    record(db, slug, "cancel", **detail)
 
 
 def recover(db):
     # Called only after taking the exclusive runner lock. No remote orders exist.
-    if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
-        for slug, in db.execute("select slug from reservation").fetchall():
-            release(db, slug, reason="interrupted paper intent")
+    for table in ("reservation", "reservations"):
+        if db.execute("select 1 from sqlite_master where name=?", (table,)).fetchone():
+            for slug, in db.execute(f"select slug from {table}").fetchall():
+                release(db, slug, reason="interrupted paper intent")
 
 
 def fill(db, slug, side, token, end, price, rate, match=None):
@@ -343,14 +398,13 @@ def fill(db, slug, side, token, end, price, rate, match=None):
     cost = int(((match["gross"] if match else 5*price)+fee)*UNIT)
     with db:
         db.execute("begin immediate")
-        if db.execute("select 1 from sqlite_master where name='reservation'").fetchone():
-            db.execute("delete from reservation where slug=?", (slug,))
+        reservation_schema(db)
+        reserved = db.execute("select amount from reservations where slug=?", (slug,)).fetchone()
+        db.execute("delete from reservations where slug=?", (slug,))
         s = summary(db)
-        if (not 0 < cost <= 5*UNIT or cost > round(s["cash"]*UNIT)
-                or s["reserved"] or s["unsettled_cost"] or s["today"]-cost/UNIT < -5
-                or s["drawdown"]+cost/UNIT > 10 or clock.now() >= end
-                or db.execute("select 1 from orders where slug=?", (slug,)).fetchone()):
-            record(db, slug, "skip-risk")
+        reason = risk_reason(db, slug, cost, s)
+        if reason or clock.now() >= end or reserved and cost > reserved[0]:
+            record(db, slug, "skip-risk", reason=reason or "expired or cost exceeds reservation")
             return
         db.execute("insert into orders values (?,?,?,?,?,?,?,NULL,NULL,NULL)",
                    (slug, side, token, end, cost, int(fee*UNIT), clock.now()))
@@ -455,25 +509,40 @@ def snapshot(asset="btc", *, prediction=None):
         return acquire()
 
 
-def cycle(db, asset="btc", strategy="momentum"):
+def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
     if strategy not in ("oracle_fusion", "momentum"):
         raise ValueError("Unsupported paper strategy")
-    held = db.execute("select slug,side,token,expiry from orders where paid is null").fetchone()
-    held_asset = held[0].split("-", 1)[0] if held else None
-    if held and (held_asset == asset or held_asset not in ASSETS and asset == "btc"):
+    holdings = [] if sample_only else [row for row in db.execute("select slug,side,token,expiry from orders where paid is null order by expiry,rowid")
+                if row[0].split("-", 1)[0] == asset or row[0].split("-", 1)[0] not in ASSETS and asset == "btc"]
+    held_asset = asset if holdings else None
+    current_start = int(clock.now()//300)*300
+    current_slug = f"{asset}-updown-5m-{current_start}"
+    if (holdings and strategy == "oracle_fusion" and getattr(local, "running", False)
+            and 60 <= current_start+300-clock.now() <= 90 and getattr(local, "sampled", None) != current_slug):
+        try:
+            cycle(db, asset, strategy, sample_only=True)
+        except ERRORS as error:
+            with db:
+                record(db, current_slug, "research-error", reason=str(error))
+    messages = []
+    for held in holdings:
         if clock.now() >= held[3]:
             resolve(db, *held[:3])
             paid = db.execute("select paid from orders where slug=?", (held[0],)).fetchone()[0]
             if paid is not None:
-                return f"SETTLED {held[0]}: official outcome; virtual payout ${paid/UNIT:.2f}"
-            return f"WAIT {held[0]}: expired position pending official resolution"
+                messages.append(f"SETTLED {held[0]}: official outcome; virtual payout ${paid/UNIT:.2f}")
+            else:
+                messages.append(f"WAIT {held[0]}: expired position pending official resolution")
+            continue
         if getattr(local, "running", False):
             mark = book(held[2])
             if mark["support"] >= 5:
                 with db:
                     db.execute("insert into events values (?,?,?,?)", (mark["ts"], held[0], "mark",
                                json.dumps(dict(bid_value=float(5*mark["bid"])))))
-        return f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry"
+        messages.append(f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry")
+    if messages:
+        return "; ".join(messages)
     info = None
     if strategy == "momentum" and getattr(local, "running", False) and clock.synced is None:
         clock.sync()
@@ -509,8 +578,6 @@ def cycle(db, asset="btc", strategy="momentum"):
         side, reasons = fusion_choice(info, quotes, end=end, now=now, rate=rate)
         details = (f"{slug}: {end-now:.0f}s left; fusion P(up)={info['p_up']:.3f} "
                    f"[uncalibrated proxy]; PTB={info['reference']:.6f}")
-        if held:
-            reasons.append(f"shared account exposure already held by {held_asset.upper()}")
         if reasons or side is None:
             return f"WAIT {details}; " + "; ".join(reasons)
         minimum_price, minimum_depth = D(".12"), 5
@@ -523,6 +590,8 @@ def cycle(db, asset="btc", strategy="momentum"):
         context = f"{slug}: {end-now:.0f}s left; {side} ask={q['ask']}"
         if reasons:
             return f"WAIT {context}; " + "; ".join(reasons)
+    if sample_only:
+        return f"WAIT {slug}: research observation only; no order"
     started = time.monotonic()
     submitted = clock.now()
     if any(not 0 <= submitted-quote["ts"] <= 2 for quote in quotes.values()):
@@ -712,9 +781,10 @@ def parallel(db, assets, strategy):
     stop = threading.Event()
     held = {slug.split("-")[0] for slug, in db.execute("select slug from orders where paid is null")}
     work = set(assets) | held.intersection(ASSETS)
-    with ThreadPoolExecutor(len(work), thread_name_prefix="paper") as pool:
+    with ThreadPoolExecutor(len(work)+1, thread_name_prefix="paper") as pool:
         try:
             futures = [pool.submit(monitor, path, a, strategy, stop, a in assets) for a in work]
+            futures.append(pool.submit(label_monitor, path, stop))
             while futures:
                 done, futures = wait(futures, timeout=.5, return_when=FIRST_COMPLETED)
                 for future in done:
@@ -722,6 +792,17 @@ def parallel(db, assets, strategy):
         finally:
             stop.set()
     return 0
+
+
+def label_monitor(path, stop):
+    """Resolve observed abstentions as well as trades, without delaying entries."""
+    from .research import collect
+    try:
+        with closing(sqlite3.connect(path.as_uri()+"?mode=rw", uri=True, timeout=15)) as db:
+            while not stop.wait(60):
+                collect(db, limit=8, stop=stop)
+    finally:
+        public_http.close()
 
 
 def main(args):
@@ -750,6 +831,8 @@ def main(args):
         from .logx import init_logging
         path = init_logging(mode="paper")
         print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | strategy={opts.strategy} | shared persistent $100 paper account")
+        print("[paper] Five shares per buy | one position per coin | up to four positions | "
+              "$20 exposure/daily-loss/drawdown caps | FOK only")
         if opts.strategy == 'oracle_fusion':
             print("[warn] Experimental TWAP proxy model; uncalibrated probabilities, no validated trading edge")
         print("[warn] Chainlink PolyBolt unavailable in public mode (authenticated feed)")
@@ -792,6 +875,7 @@ def main(args):
 
 def account_line(state):
     return (f"[account] cash ${state['cash']:.2f} | held ${state['unsettled_cost']:.2f} | "
+            f"open {state['open_positions']}/{state['max_positions']} | "
             f"P&L ${state['realized']:+.2f} | fees ${state['fees']:.4f} | W/L {state['wins']}/{state['losses']}")
 
 
@@ -880,8 +964,7 @@ def _run_cycles(db, once, assets, strategy):
     while True:
         failed = False
         work_assets = list(assets)
-        held = db.execute("select slug from orders where paid is null").fetchone()
-        if held:
+        for held in db.execute("select slug from orders where paid is null order by rowid desc").fetchall():
             held_asset = held[0].split("-", 1)[0]
             if held_asset in ASSETS and held_asset not in work_assets:
                 # Changing the watch list must never orphan an existing position.

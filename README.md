@@ -26,10 +26,15 @@ verified fees and both executable books for each coin without trading or
 opening the account. The tests also check each coin's UP and DOWN paper fill,
 fee accounting, restart and official-settlement handling with controlled data.
 Live market conditions can still fail a probe: read the per-coin error instead
-of assuming that all four passed. `WAIT` for insufficient estimated edge,
-another held position or official resolution is an expected strategy state.
-One shared position is allowed across all four coins. Stopping preserves it;
-restarting resumes settlement checks. Preserve `data/paper_v2/account.db`.
+of assuming that all four passed. `WAIT` for insufficient estimated edge or
+official resolution is an expected strategy state. Each coin can hold its own
+position while the others independently seek eligible entries. Up to four
+positions share the same $100 initial account: exactly five shares per buy,
+one unsettled position or intent per coin, and $20 aggregate exposure, daily
+worst-case loss and drawdown caps. Pending settlement and reserved cash count
+against those limits. No coin is bought merely because another one was bought.
+Stopping preserves all positions; restarting resumes settlement checks.
+Preserve `data/paper_v2/account.db`; an existing account is never reset to $100.
 
 Console logs keep the existing `HH:MM | status | message` layout, colors and
 per-cycle frequency. Messages use the coin name instead of the full market slug,
@@ -43,9 +48,9 @@ the periodic reporter. Colors remain disabled for redirected output/NO_COLOR.
 
 ```text
 22:20 |      wait | BTC | 240s | DOWN 0.16 | edge +0.001 | edge too low
-22:20 |      wait | ETH | position held: XRP
+22:20 |      wait | ETH | 240s | UP 0.62 | edge +0.010 | edge too low
 22:20 |      wait | XRP | awaiting official settlement
-22:20 |   account | cash $95.74 | held $4.26 | P&L $+0.00 | fees $0.0064 | W/L 0/0
+22:20 |   account | cash $95.74 | held $4.26 | open 1/4 | P&L $+0.00 | fees $0.0064 | W/L 0/0
 ```
 
 ### Paper versus future live execution
@@ -93,7 +98,7 @@ the runner. Ctrl+C stops it. Keep legacy balances and simulations separate.
 
 BTC, ETH, SOL and XRP five-minute markets are monitored by default. Use
 `--assets btc` (or another comma-separated subset) to limit the selection.
-All four share the existing account, one open position and account-wide risk
+All four share the existing account, up to four open positions and account-wide risk
 limits. An empty or unavailable book for one coin does not stop the others.
 
 `oracle_fusion` is the new default experimental paper strategy. It is inspired
@@ -138,15 +143,43 @@ within an additional two seconds plus the conservative clock uncertainty;
 the snapshot must still be at or after simulated arrival and at most two
 seconds old. A late or unavailable snapshot cancels the intent without a fill.
 The runner never chases an ask above the original limit; cancellations report
-the original and observed prices. Five shares, one position, $5 daily loss and
-$10 drawdown limits including proposed exposure. Explicit market fee metadata
+the original and observed prices. Five shares per buy, one position per coin,
+$20 aggregate exposure/daily worst-case loss/drawdown limits including all
+unresolved positions and reserved/proposed exposure. Explicit market fee metadata
 is required: BTC uses rate 0.05 and ETH/SOL/XRP use 0.01, with exponent 1,
 as documented at https://docs.polymarket.com/trading/fees. Unknown schedules
 skip entry. Official binary payouts only. Final closed V2 oracle resolutions
 and legacy UMA resolutions are supported; active/disputed or fractional payout
 states remain pending.
 Pending exposure is carried at cost. Reserved cash stays zero for synchronous
-all-or-none virtual fills. REST snapshots cannot prove execution or live P&L.
+all-or-none virtual fills once their intents complete; concurrent pending
+intents reserve their worst-case limit cost. REST snapshots cannot prove
+execution or live P&L. FAK remains disabled because it can fill fewer than five
+shares; its offline depth model is not a persistent trading policy.
+
+Research observations continue for held coins in the 60–90 second sample band.
+A separate worker checks official outcomes for previously observed markets
+every minute, including abstentions. Training and calibration require at least
+90 and 30 distinct five-minute windows after outcome-availability purging;
+four coins in the same window do not count as four independent windows.
+
+```powershell
+python -m pip install -r requirements-research.txt
+python -m polysage.research --check-ml
+python -m polysage.research
+python tools/ws_check.py --seconds 30
+python tools/forward_check.py --seconds 600
+```
+
+The ML check uses synthetic runtime fixtures to exercise fitting, calibration,
+prediction and training sensitivity for all three estimators. It is not a
+performance evaluation. The forward check creates a separate $100 paper
+account under `data/forward_*` and saves a report. It stops after the requested
+observation duration plus in-flight request/shutdown and label-collection time.
+The WebSocket check requires fresh real book pairs before and after a forced
+resubscription. It exits unsuccessfully if the actual exchange cannot be checked.
+See [current readiness evidence](docs/readiness-2026-12-17.md) for verified
+results and remaining external requirements.
 
 Public requests identify themselves as PolySage and request JSON. Each request
 uses a 15-second socket timeout and retries a connection/TLS failure once after
