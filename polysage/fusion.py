@@ -7,7 +7,8 @@ Gaussian probabilities and constant-basis assumptions are not calibrated.
 import math
 import threading
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
+from .execution import SHARES, fee_at
 from statistics import NormalDist
 from urllib.parse import urlencode
 
@@ -96,7 +97,7 @@ def choose(info, quotes, *, end, now, rate):
     candidates = []
     for side, probability in (("UP", p_up), ("DOWN", 1-p_up)):
         q = quotes[side]
-        fee = (5*rate*q['ask']*(1-q['ask'])).quantize(D('.00001'), rounding=ROUND_HALF_UP)/5
+        fee = fee_at(q["ask"], rate)/SHARES
         edge = probability-float(q['ask']+fee)
         reasons = []
         if not 20 <= end-now <= 240:
@@ -114,6 +115,58 @@ def choose(info, quotes, *, end, now, rate):
         probability = p_up if side == 'UP' else 1-p_up
         reasons.insert(0, f"{side} ask={quotes[side]['ask']}; model p={probability:.3f}; estimated net edge={edge:+.3f}")
     return (side if eligible else None), reasons
+
+
+FAVORITE_90 = "favorite_90"
+FAVORITE = "confirmed_favorite"
+FAVORITE_MIN = D(".80")
+FAVORITE_DEPTH = 2*SHARES
+
+
+def favorite_90(quotes):
+    """Directional comparator only. A high midpoint alone is not an edge."""
+    up = quotes["UP"]
+    midpoint = (up["ask"]+up["bid"])/2
+    if midpoint >= D(".90"):
+        return "UP"
+    if midpoint <= D(".10"):
+        return "DOWN"
+    return None
+
+
+def favorite_entry(info, quotes, *, end, now, rate):
+    """Price-only comparator for the isolated forward harness."""
+    if not 60 <= end-now <= 90:
+        return None, ["favorite entry window requires 60-90s remaining"]
+    side = favorite_90(quotes)
+    if side is None:
+        return None, ["no market favorite at 90%"]
+    if quotes[side]["size"] < SHARES or quotes[side]["ask"] < D(".90"):
+        return None, ["no executable favorite"]
+    return side, []
+
+
+def confirmed_favorite(info, quotes, *, end, now, rate):
+    """Predefined paper challenger. Require market and TWAP proxy agreement."""
+    if not 60 <= end-now <= 90:
+        return None, ["favorite entry window requires 60-90s remaining"]
+    if not 0 <= now-info["asof"] <= 5 or not 0 <= info["p_up"] <= 1:
+        return None, ["invalid or stale predictor"]
+    side = max(quotes, key=lambda s: quotes[s]["bid"])
+    q = quotes[side]
+    ask = q["ask"]
+    probability = D(str(info["p_up"]))
+    if side == "DOWN":
+        probability = 1-probability
+    edge = probability-ask-fee_at(ask,rate)/SHARES
+    reasons = []
+    if q["bid"] < FAVORITE_MIN or ask > D(".95"):
+        reasons.append("favorite requires bid >= 0.80 and ask <= 0.95")
+    if not 0 < ask-q["bid"] <= D(".01") or q["size"] < FAVORITE_DEPTH:
+        reasons.append("favorite needs spread <= 0.01 and 10 shares")
+    if probability < D(".90") or edge < D(".04"):
+        reasons.append(f"proxy p={probability:.3f}, estimated net edge={edge:+.3f} below favorite criteria")
+    return (None if reasons else side), reasons
 
 
 class Fusion(threading.local):

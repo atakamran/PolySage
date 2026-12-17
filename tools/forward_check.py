@@ -21,6 +21,8 @@ from polysage import paper as p, public_http, research
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=float, default=600)
+    parser.add_argument("--strategy", choices=("oracle_fusion", "momentum", p.FAVORITE, p.FAVORITE_90),
+                        default="oracle_fusion")
     args = parser.parse_args()
     if not 0 < args.seconds <= 86400:
         parser.error("--seconds must be in (0, 86400]")
@@ -33,7 +35,7 @@ def main():
         began = time.monotonic()
         try:
             with ThreadPoolExecutor(4) as pool:
-                jobs = [pool.submit(p.monitor, root/"account.db", asset, "oracle_fusion", stop, True)
+                jobs = [pool.submit(p.monitor, root/"account.db", asset, args.strategy, stop, True)
                         for asset in p.ASSETS]
                 try:
                     for job in jobs:
@@ -46,7 +48,7 @@ def main():
         with db:
             db.execute("begin")
             rows = research.dataset(db)
-            report = dict(root=str(root), elapsed_seconds=time.monotonic()-began,
+            report = dict(strategy=args.strategy, root=str(root), elapsed_seconds=time.monotonic()-began,
                           account=p.summary(db), assets=research.telemetry(db),
                           events=dict(db.execute("select kind,count(*) from events group by kind")),
                           resolved_samples=len(rows), independent_windows=len({r["start"] for r in rows}),

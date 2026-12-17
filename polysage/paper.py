@@ -13,12 +13,14 @@ import time
 import uuid
 from datetime import datetime
 from contextlib import closing, contextmanager
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request
-from .fusion import Fusion, choose as fusion_choice
+from .fusion import (Fusion, choose as fusion_choice, confirmed_favorite, favorite_90, FAVORITE,
+                     FAVORITE_MIN, FAVORITE_DEPTH, FAVORITE_90, favorite_entry)
+from .execution import SHARES
 from .public_http import urlopen
 
 ROOT = Path(__file__).resolve().parents[1] / "data" / "paper_v2"
@@ -432,7 +434,7 @@ def reserve(db, slug, amount, **detail):
             local.skip_reason = reason
             return False
         db.execute("insert into reservations values(?,?,?)", (slug, slug.split("-", 1)[0], amount))
-        record(db, slug, "intent", version=execution.VERSION, tif="FOK", **detail)
+        record(db, slug, "intent", version=execution.VERSION, tif=execution.TIF, shares=SHARES, **detail)
     return True
 
 
@@ -455,12 +457,12 @@ def recover(db):
 
 def fill(db, slug, side, token, end, price, rate, match=None, *, require_reservation=False):
     # Five-share FOK at the observed ask. No partial exit or synthetic fallback.
-    fee = (5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
+    fee = execution.fee_at(price,rate)
     if match:
-        if match["shares"] != 5 or match["tif"] != "FOK":
+        if match["shares"] != SHARES or match["tif"] != execution.TIF or match.get("unfilled", 0):
             raise ValueError("Ledger accepts only completed five-share FOK orders")
         fee = match["fee"]
-    cost = int(((match["gross"] if match else 5*price)+fee)*UNIT)
+    cost = int(((match["gross"] if match else SHARES*price)+fee)*UNIT)
     with db:
         db.execute("begin immediate")
         reservation_schema(db)
@@ -477,7 +479,7 @@ def fill(db, slug, side, token, end, price, rate, match=None, *, require_reserva
             return
         db.execute("insert into orders values (?,?,?,?,?,?,?,NULL,NULL,NULL)",
                    (slug, side, token, end, cost, int(fee*UNIT), clock.now()))
-        record(db, slug, "fill", price=price, shares=5, fee=fee, execution=match)
+        record(db, slug, "fill", price=price, shares=SHARES, fee=fee, execution=match)
     return True
 
 
@@ -491,7 +493,7 @@ def resolve(db, slug, side, token):
     with db:
         updated = db.execute("""update orders set paid=?, outcome=?, settled=?
             where slug=? and paid is null and expiry<=? and side=? and token=?""",
-            (5*UNIT if winner == side else 0, winner, clock.now(), slug, clock.now(), side, token))
+            (SHARES*UNIT if winner == side else 0, winner, clock.now(), slug, clock.now(), side, token))
         if updated.rowcount:
             record(db, slug, "virtual-payout", winner=winner)
 
@@ -584,14 +586,14 @@ def snapshot(asset="btc", *, prediction=None):
 
 
 def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
-    if strategy not in ("oracle_fusion", "momentum"):
+    if strategy not in ("oracle_fusion", FAVORITE, FAVORITE_90, "momentum"):
         raise ValueError("Unsupported paper strategy")
     holdings = [] if sample_only else [row for row in db.execute("select slug,side,token,expiry from orders where paid is null order by expiry,rowid")
                 if row[0].split("-", 1)[0] == asset or row[0].split("-", 1)[0] not in ASSETS and asset == "btc"]
     held_asset = asset if holdings else None
     current_start = int(clock.now()//300)*300
     current_slug = f"{asset}-updown-5m-{current_start}"
-    if (holdings and strategy == "oracle_fusion" and getattr(local, "running", False)
+    if (holdings and strategy in ("oracle_fusion", FAVORITE, FAVORITE_90) and getattr(local, "running", False)
             and 60 <= current_start+300-clock.now() <= 90 and getattr(local, "sampled", None) != current_slug):
         try:
             cycle(db, asset, strategy, sample_only=True)
@@ -610,17 +612,17 @@ def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
             continue
         if getattr(local, "running", False):
             mark = book(held[2])
-            if mark["support"] >= 5:
+            if mark["support"] >= SHARES:
                 with db:
                     db.execute("insert into events values (?,?,?,?)", (mark["ts"], held[0], "mark",
-                               json.dumps(dict(bid_value=float(5*mark["bid"])))))
+                               json.dumps(dict(bid_value=float(SHARES*mark["bid"])))))
         messages.append(f"HOLD {held[0]}: position open; {held[3]-clock.now():.0f}s until expiry")
     if messages:
         return "; ".join(messages)
     info = None
     if strategy == "momentum" and getattr(local, "running", False) and clock.synced is None:
         clock.sync()
-    if strategy == "oracle_fusion":
+    if strategy in ("oracle_fusion", FAVORITE, FAVORITE_90):
         if clock.synced is None or time.monotonic()-clock.synced >= 60:
             clock.sync()
         # Warm immutable window metadata before acquiring fast-changing data.
@@ -649,12 +651,22 @@ def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
                 and getattr(local, "sampled", None) != slug and 0 <= now-info["asof"] <= 5):
             local.sampled = slug
             local.shadow = (slug, now, tokens, quotes, end)
-        side, reasons = fusion_choice(info, quotes, end=end, now=now, rate=rate)
+            # Log before any later depth or result is known. Never reserve
+            # money for a shadow signal or use a second account for sizing.
+            candidate, why = confirmed_favorite(info, quotes, end=end, now=now, rate=rate)
+            with db:
+                record(db, slug, "favorite-signal", decision_ts=now, side=candidate,
+                       favorite_90=favorite_90(quotes), reasons=why, strategy=FAVORITE,
+                       research_only=strategy != FAVORITE or sample_only)
+        choose = {FAVORITE:confirmed_favorite, FAVORITE_90:favorite_entry}.get(strategy, fusion_choice)
+        side, reasons = choose(info, quotes, end=end, now=now, rate=rate)
         details = (f"{slug}: {end-now:.0f}s left; fusion P(up)={info['p_up']:.3f} "
                    f"[uncalibrated proxy]; PTB={info['reference']:.6f}")
         if reasons or side is None:
             return f"WAIT {details}; " + "; ".join(reasons)
-        minimum_price, minimum_depth = D(".12"), 5
+        minimum_price, minimum_depth = {
+            FAVORITE:(FAVORITE_MIN, FAVORITE_DEPTH), FAVORITE_90:(D(".90"), SHARES)
+        }.get(strategy, (D(".12"), SHARES))
         q = quotes[side]
     else:
         # Previous experimental favorite-price filter, retained explicitly.
@@ -670,12 +682,19 @@ def cycle(db, asset="btc", strategy="momentum", *, sample_only=False):
     submitted = clock.now()
     if any(not 0 <= submitted-quote["ts"] <= 2 for quote in quotes.values()):
         return f"SKIP {slug}: books became stale before intent"
+    if strategy in (FAVORITE, FAVORITE_90) and not 60 <= end-submitted <= 90:
+        return f"SKIP {slug}: favorite window changed before intent"
     if info and not 0 <= submitted-info["asof"] <= 5:
         return f"SKIP {slug}: predictor stale before intent"
     arrival = submitted + execution.DELAY
-    maximum = int((5*q["ask"] + (5*rate*q["ask"]*(1-q["ask"])).quantize(
-        D(".00001"), rounding=ROUND_HALF_UP))*UNIT)
-    if not reserve(db, slug, maximum, side=side, limit=q["ask"], arrival=arrival,
+    if getattr(local, "running", False):
+        plan = execution.prepare_buy(slug=slug, outcome=side, tokens=tokens, quotes=quotes,
+                                     rate=rate, now=submitted, expiry=end, strategy=strategy)
+    else:
+        # Standalone offline cycles may supply only top-of-book observations.
+        plan = execution.buy_terms(q["ask"],rate)
+    maximum = int(plan["max_cost"]*UNIT)
+    if not reserve(db, slug, maximum, side=side, limit=plan["limit"], arrival=arrival, plan=plan,
                    clock_uncertainty=clock.uncertainty, strategy=strategy, rate=rate,
                    model_version=info.get('strategy') if info else None):
         return f"SKIP {slug}: risk, cash, expiry, or duplicate-market guard ({getattr(local, 'skip_reason', 'unknown')})"
@@ -745,6 +764,8 @@ def arrive(db, slug, side, tokens, end, q, rate, strategy, minimum_price,
     cancelled = []
     if q.get("condition") != fresh.get("condition"):
         cancelled.append("arrival condition mismatch")
+    if strategy == FAVORITE and (fresh["bid"] < FAVORITE_MIN or fresh["ask"]-fresh["bid"] > D(".01")):
+        cancelled.append("favorite lost book support")
     if fresh["ask"] < minimum_price:
         cancelled.append(f"arrival ask {fresh['ask']} below {minimum_price}")
     if fresh["ask"] > q["ask"]:
@@ -896,7 +917,10 @@ def monitor(path, asset, strategy, stop, watch):
                 print(message, flush=True)
                 if local.shadow:
                     shadow(db, *local.shadow)
-                stop.wait(5)
+                # Once officially paid, this asset can observe the new window
+                # immediately. Other workers and their holdings are independent.
+                if category != "SETTLED":
+                    stop.wait(5)
     finally:
         if local.feed:
             local.feed.close()
@@ -940,7 +964,7 @@ def main(args):
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--probe", action="store_true", help="read public books without writing to the account")
     parser.add_argument("--assets", default=",".join(ASSETS), help="comma-separated subset of btc,eth,sol,xrp")
-    parser.add_argument("--strategy", choices=("oracle_fusion", "momentum"), default="oracle_fusion")
+    parser.add_argument("--strategy", choices=("oracle_fusion", FAVORITE, "momentum"), default="oracle_fusion")
     opts = parser.parse_args(args)
     assets = tuple(dict.fromkeys(value.strip().lower() for value in opts.assets.split(",")))
     if not assets or any(asset not in ASSETS for asset in assets):
@@ -961,7 +985,7 @@ def main(args):
         print(f"[paper] Monitoring {', '.join(a.upper() for a in assets)} | strategy={opts.strategy} | shared persistent $100 paper account")
         print("[paper] Five shares per buy | one position per coin | up to four positions | "
               "$20 exposure/daily-loss/drawdown caps | FOK only")
-        if opts.strategy == 'oracle_fusion':
+        if opts.strategy in ('oracle_fusion', FAVORITE):
             print("[warn] Experimental TWAP proxy model; uncalibrated probabilities, no validated trading edge")
         print("[warn] Chainlink PolyBolt unavailable in public mode (authenticated feed)")
         if path:

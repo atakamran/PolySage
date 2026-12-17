@@ -12,11 +12,11 @@ from importlib.metadata import version
 import sqlite3
 from collections import Counter, defaultdict
 from contextlib import closing
-from decimal import Decimal as D, ROUND_HALF_UP
+from decimal import Decimal as D
 from statistics import mean, correlation
 
 from . import execution, paper
-from .fusion import VERSION, choose
+from .fusion import VERSION, choose, confirmed_favorite, favorite_90, favorite_entry, FAVORITE_MIN, FAVORITE_DEPTH
 
 SPEC = "window-v2"
 FEATURES = ("mid", "spread", "imbalance", "remaining", "proxy_move", "sigma",
@@ -41,8 +41,10 @@ def progress(db, strategy):
             if data.get("data_pause_s"):
                 state += "/paused"
         health.append(f"{asset}={state}")
-    model = VERSION if strategy == "oracle_fusion" else "momentum"
-    return (f"[research] {model} | ML collecting {n} windows, >= {max(0,123-n)} more to first fold "
+    model = VERSION if strategy == "oracle_fusion" else strategy
+    actions = db.execute("""select count(*), count(json_extract(detail,'$.side')),
+                         count(json_extract(detail,'$.favorite_90')) from events where kind='favorite-signal'""").fetchone()
+    return (f"[research] {model} | signals 90% {actions[2]}/{actions[0]}, confirmed {actions[1]}/{actions[0]} | ML collecting {n} windows, >= {max(0,123-n)} more to first fold "
             f"| last prediction {age} | " + " ".join(health))
 
 
@@ -291,7 +293,9 @@ def score(rows, probs):
                 brier_ci95=interval(rows, errors))
 
 
-def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=False):
+def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=False, favorite=False):
+    if favorite not in (False, "favorite_90", "confirmed_favorite"):
+        raise ValueError("Unknown favorite strategy")
     if cap not in (10, 20) or delay not in (execution.DELAY, 1.5):
         raise ValueError("Unsupported scenario")
     streak = paused_until = attempts = 0
@@ -320,7 +324,7 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
         if kind == "settlement":
             r, cost, side = payload
             pending.pop(r["asset"])
-            profit = (D(5) if (side == "UP") == bool(r["y"]) else D(0))-cost
+            profit = (D(execution.SHARES) if (side == "UP") == bool(r["y"]) else D(0))-cost
             streak = streak+1 if profit < 0 else 0
             if streak >= 4:
                 paused_until = instant+1800
@@ -336,6 +340,9 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
             maximum = reserved.pop(r["asset"])
             rate, end = D(r["rate"]), r["start"]+300
             q, initial = a["quotes"][side], r["quotes"][side]
+            if favorite == "confirmed_favorite" and (D(q["bid"]) < FAVORITE_MIN or D(q["ask"])-D(q["bid"]) > D(".01")):
+                reasons["favorite lost book support"] += 1
+                continue
             if (D(q["ask"]) < floor or D(q["size"]) < depth
                     or q.get("condition") != initial.get("condition")):
                 reasons["arrival price or depth"] += 1
@@ -354,7 +361,7 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
                 reasons["risk"] += 1
                 continue
             fees += match["fee"]
-            slippage += match["gross"]-5*initial["ask"]
+            slippage += match["gross"]-execution.SHARES*initial["ask"]
             pending[r["asset"]] = (r, cost, side)
             purchased.add((r["asset"], r["start"]))
             push(r["resolved"], 0, "settlement", (r, cost, side))
@@ -366,7 +373,13 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
             reasons["missing paired depth"] += 1
             continue
         quotes, rate, end = r["quotes"], D(r["rate"]), r["start"]+300
-        if probabilities is None:
+        if favorite == "favorite_90":
+            side, why = favorite_entry(None, quotes, end=end, now=r["at"], rate=rate)
+            floor, depth = D(".90"), execution.SHARES
+        elif favorite == "confirmed_favorite":
+            side, why = favorite_decision(r)
+            floor, depth = FAVORITE_MIN, FAVORITE_DEPTH
+        elif probabilities is None:
             side = max(quotes, key=lambda k: quotes[k]["bid"])
             why = paper.momentum_reasons(quotes[side], r["at"], end, None)
             floor, depth = D(".65"), 10
@@ -382,7 +395,7 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
             reasons["shared exposure"] += 1
             continue
         price = quotes[side]["ask"]
-        maximum = 5*price+(5*rate*price*(1-price)).quantize(D(".00001"), rounding=ROUND_HALF_UP)
+        maximum = execution.buy_terms(price,rate)["max_cost"]
         if risk(maximum, instant):
             reasons["risk"] += 1
             continue
@@ -409,14 +422,57 @@ def replay(rows, probabilities=None, *, delay=execution.DELAY, cap=20, breakers=
                 profit_factor=sum(p for p in profits if p>0)/losses if losses else None)
 
 
-def scenarios(rows, probs=None):
+def favorite_decision(row):
+    return confirmed_favorite(dict(p_up=row["x"][-1], asof=row["at"]-row["x"][8]),
+                              row["quotes"], now=row["at"], end=row["start"]+300, rate=D(row["rate"]))
+
+
+def compare_signals(rows):
+    """Directional hit rates at a fixed decision point, including missing arrivals.
+    Never interpret a correct call as a fill. Later windows are descriptive only.
+    """
+    windows = sorted({r["start"] for r in rows})
+    cutoff = windows[len(windows)*2//3] if windows else None
+    groups = {name:[] for name in ("market", "fusion", "favorite_90", "momentum",
+                                   "fusion_entry", "confirmed_favorite")}
+    for row in rows:
+        x, q, at, end = row["x"], row["quotes"], row["at"], row["start"]+300
+        side = max(q, key=lambda s:q[s]["bid"])
+        def add(name, pick):
+            if pick:
+                groups[name].append((row,int((pick=="UP")==bool(row["y"])),pick))
+        for name,p in (("market",x[0]), ("fusion",x[-1])):
+            if p != .5:
+                add(name,"UP" if p>.5 else "DOWN")
+        add("favorite_90",favorite_90(q))
+        if not paper.momentum_reasons(q[side],at,end,None):
+            add("momentum",side)
+        add("fusion_entry",choose(dict(p_up=x[-1],asof=at-x[8]),q,end=end,now=at,rate=D(row["rate"]))[0])
+        add("confirmed_favorite",favorite_decision(row)[0])
+
+    def stats(entries):
+        hits = [hit for _,hit,_ in entries]
+        costs = [float(execution.buy_terms(row["quotes"][side]["ask"],D(row["rate"]))["max_cost"]
+                       /execution.SHARES) for row,_,side in entries]
+        return dict(signals=len(entries), correct=sum(hits), hit_rate=mean(hits) if hits else None,
+                    windows=len({row["start"] for row,_,_ in entries}),
+                    paired_depth=sum(row["arrival"] is not None for row,_,_ in entries),
+                    mean_break_even_at_ask=mean(costs) if costs else None,
+                    hit_ci95=interval([row for row,_,_ in entries],hits))
+    return {name:dict(**stats(entries), abstained=len(rows)-len(entries),
+                      earlier=stats([v for v in entries if v[0]["start"] < cutoff]),
+                      later=stats([v for v in entries if v[0]["start"] >= cutoff]))
+            for name,entries in groups.items()}
+
+
+def scenarios(rows, probs=None, *, favorite=False):
     matched = [i for i,r in enumerate(rows) if r["arrival"] and r.get("arrivals",{}).get(1.5)]
     subset = [rows[i] for i in matched]
     values = None if probs is None else [probs[i] for i in matched]
-    return dict(replay=replay(rows, probs, breakers=True),
-                conservative=replay(rows, probs, cap=10, breakers=True),
+    return dict(replay=replay(rows, probs, breakers=True, favorite=favorite),
+                conservative=replay(rows, probs, cap=10, breakers=True, favorite=favorite),
                 paired_windows=len({r["start"] for r in subset}),
-                latency=[replay(subset, values, delay=d, breakers=True) for d in (.5,1.5)])
+                latency=[replay(subset, values, delay=d, breakers=True, favorite=favorite) for d in (.5,1.5)])
 
 
 def evaluate(rows):
@@ -446,6 +502,8 @@ def evaluate(rows):
         p={k:v[i] for k,v in predictions.items()}, training_sensitivity={k:v[i] for k,v in uncertainty.items()})
         for i,row in enumerate(output)]
     report["momentum"] = scenarios(output)
+    for name in ("confirmed_favorite","favorite_90"):
+        report[name] = scenarios(output, favorite=name)
     for name, probs in predictions.items():
         delta = [(r["y"]-p)**2-(r["y"]-r["x"][-1])**2 for r,p in zip(output,probs)]
         metrics = score(output, probs)
@@ -461,7 +519,10 @@ def evaluate(rows):
 def baselines(rows):
     if not rows:
         return None
-    out = dict(evidence="descriptive only, all eligible historical observations", momentum=scenarios(rows))
+    out = dict(evidence="descriptive only, all eligible historical observations", momentum=scenarios(rows),
+               signal_accuracy=compare_signals(rows),
+               confirmed_favorite=scenarios(rows, favorite="confirmed_favorite"),
+               favorite_90=scenarios(rows, favorite="favorite_90"))
     for name, index in (("market",0), ("fusion",-1)):
         values = [r["x"][index] for r in rows]
         out[name] = dict(**score(rows, values), **scenarios(rows, values))
@@ -474,6 +535,21 @@ def distribution(values):
     ordered = sorted(values)
     return dict(n=len(values), p50_ms=round(ordered[math.ceil(.5*len(values))-1], 2),
                 p95_ms=round(ordered[math.ceil(.95*len(values))-1], 2))
+
+
+def logged_favorites(signals, rows):
+    # Only prospective signals that were actually persisted before observation
+    # of arrival and settlement count in this separate cohort.
+    recorded = {(slug, entry["decision_ts"]):entry for slug,raw,ts in signals
+        for entry in [json.loads(raw)] if 0 <= ts-entry["decision_ts"] < execution.DELAY}
+    matched = []
+    for row in rows:
+        log = recorded.get((row["slug"],row["at"]))
+        if log and log["favorite_90"] == favorite_90(row["quotes"]) and log["side"] == favorite_decision(row)[0]:
+            matched.append(row)
+    return dict(recorded=len(recorded), eligible_labeled=len(matched),
+                signals=compare_signals(matched) if matched else {},
+                **{name:scenarios(matched, favorite=name) for name in ("favorite_90","confirmed_favorite")})
 
 
 def execution_stats(db):
@@ -598,13 +674,15 @@ def main():
         observed = db.execute("select count(distinct slug) from events where kind='snapshot'").fetchone()[0]
         state = paper.summary(db)
         stats = execution_stats(db)
+        # Materialize only the prospective signal records under the read lock.
+        signals = db.execute("select slug,detail,ts from events where kind='favorite-signal'").fetchall()
         db.rollback()  # release reader before fitting, bootstrapping or disk I/O
         print(json.dumps(dict(assets=assets, cycles=categories, events=events, observed=observed,
                               samples=len(rows), independent_windows=len({r["start"] for r in rows}),
                               samples_by_asset=dict(Counter(r["asset"] for r in rows)),
                               paired_depth_samples=sum(r["arrival"] is not None for r in rows),
                               account=state, paper_execution=stats, evaluation=evaluate(rows),
-                              descriptive=baselines(rows)), indent=2))
+                              descriptive=baselines(rows), prospective_favorites=logged_favorites(signals,rows)), indent=2))
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ per-cycle frequency. Messages use the coin name instead of the full market slug,
 and omit repeated reference/model explanations. Prices, estimated edge and the
 primary wait reason stay visible. Full snapshot/prediction metadata, including
 uncalibrated proxy probabilities, stays in the ledger.
+See [the favorite strategy comparison](docs/favorite-study.md) for the shadow signals, isolated forward commands and five-share order checks.
 The account prints at startup and every 30 seconds, including when unchanged
 or when the trading loop is blocked on network I/O. A separate read-only SQLite
 connection handles reporting and stops with the runner. `--once` does not start
