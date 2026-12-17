@@ -36,6 +36,35 @@ against those limits. No coin is bought merely because another one was bought.
 Stopping preserves all positions; restarting resumes settlement checks.
 Preserve `data/paper_v2/account.db`; an existing account is never reset to $100.
 
+## Start a fresh $100 paper test
+
+The default runner uses Oracle Fusion. The updated runner logs the 90% market
+favorite in shadow mode. These signals do not spend the persistent balance.
+Restart the runner after updating the code to load the new logic.
+
+For a fresh one-hour test of the 90% favorite across all four coins, run
+
+```powershell
+python tools/forward_check.py --strategy favorite_90 --seconds 3600
+```
+
+The test starts with its own $100 in a timestamped folder under `data/forward_*`.
+It saves a report at the end and leaves the ongoing account alone. Any positions
+still awaiting settlement at the deadline remain unresolved. The persistent
+runner also offers `--strategy confirmed_favorite`, a different rule requiring
+agreement with the proxy. Switching strategies on that runner keeps its ledger.
+
+To start a new **persistent** experiment, first let pending positions settle.
+You can pause new entries by placing an empty `STOP` file in `data/paper_v2`.
+Check `python run.py paper --status` for zero open positions and zero reserved
+cash. Stop the runner with Ctrl+C. Rename the entire `data/paper_v2` folder
+to a unique archive name, keeping all files together. Starting
+`python -u run.py paper` then creates a fresh $100 Oracle Fusion experiment
+with a new ID and separate history. The archived STOP file stays with the old
+account. Never delete just the database. The V1 reset command is disabled.
+
+## Console output
+
 Console logs keep the existing `HH:MM | status | message` layout, colors and
 per-cycle frequency. Messages use the coin name instead of the full market slug,
 and omit repeated reference/model explanations. Prices, estimated edge and the
@@ -495,7 +524,7 @@ daily loss limit, concurrent-position cap, per-market cooldown, stale-feed pause
 | `python run.py calibrate record [--minutes N]` | Record real windows + true oracle outcomes (read-only). |
 | `python run.py calibrate analyze [...]` | Measure calibration, bias, expectancy, frontier. |
 | `python run.py trade` | Trade (paper or live per `MODE`). |
-| `python run.py reset [--bankroll N]` | Reset the paper account. |
+| `python run.py reset [--bankroll N]` | V1 only. Disabled in V2. See [fresh paper tests](#start-a-fresh-100-paper-test). |
 | `python run.py auth / approve / balance` | Live pre-flight (see [§8](#8-going-live-what-the-bot-does-to-your-money)). |
 
 CLI flags override `.env` on any command: `--strategy`, `--bankroll`,
